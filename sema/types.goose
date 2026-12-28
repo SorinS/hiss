@@ -126,6 +126,20 @@ fn lookup_variant_sym(db: const CompilerDb&, file_id: i32, raw: const u8[:]) -> 
     return -1, false;
 }
 
+// The type an alias names (`type Meters = i64;`, goose_spec.md §3.2), read
+// where the alias is declared, when it is a scalar, a struct or an enum.
+// Any other type (an array, a slice, an optional, a reference) the emitter
+// reads from its text, which a use of the alias does not show: such a use
+// is Unsupported.
+recursive fn alias_target_desc(db: const CompilerDb&, sym: i32, depth: i32) -> TypeDesc {
+    let tsp = db.symbols[sym].type_span;
+    let atd = parse_type_desc_depth(db, text_of(db, tsp), tsp.file_id, inc_i32(depth));
+    let named = atd.kind == TyKind.Bool || is_int_ty(atd.kind) || is_float_ty(atd.kind)
+        || atd.kind == TyKind.Struct || atd.kind == TyKind.Enum;
+    guard named && !atd.is_ref && atd.array_kind == ArrayKind.None else { return TypeDesc { kind: TyKind.Unsupported, .. }; }
+    return atd;
+}
+
 fn parse_array_elem_ty(db: const CompilerDb&, raw: const u8[:], file_id: i32, depth: i32) -> TypeDesc {
     guard depth < 16 else { return TypeDesc { kind: TyKind.Unsupported, .. }; }
     let e = trim_ascii_ws(raw);
@@ -163,7 +177,7 @@ fn parse_array_elem_ty(db: const CompilerDb&, raw: const u8[:], file_id: i32, de
             return TypeDesc { kind: TyKind.Enum, sym_id: sym, is_const: is_c, .. };
         }
         if sk == SymKind.TypeAliasSym {
-            var aliased = parse_type_desc_depth(db, text_of(db, db.symbols[sym].type_span), db.symbols[sym].type_span.file_id, inc_i32(depth));
+            var aliased = alias_target_desc(db, sym, depth);
             if is_c { aliased.is_const = true; }
             return aliased;
         }
@@ -279,7 +293,8 @@ recursive fn parse_type_desc_depth(db: const CompilerDb&, raw: const u8[:], file
             return TypeDesc { kind: TyKind.Enum, sym_id: sym, is_ref: is_ref, is_const: is_const, .. };
         }
         if sk == SymKind.TypeAliasSym {
-            var atd = parse_type_desc_depth(db, text_of(db, db.symbols[sym].type_span), db.symbols[sym].type_span.file_id, inc_i32(depth));
+            var atd = alias_target_desc(db, sym, depth);
+            if atd.kind == TyKind.Unsupported { return atd; }
             if is_ref { atd.is_ref = true; }
             if is_const { atd.is_const = true; }
             return atd;
@@ -703,21 +718,27 @@ fn recorded_const_ty(db: const CompilerDb&, node_id: i32) -> TypeDesc {
     };
 }
 
-// A global without a written type is what its initializer is: an untyped
-// integer constant (IntLit), which each use adapts (goose_spec.md §3.1),
-// unless the initializer is a string, a bool, a float (an f64 that adapts
-// as a float literal does, §6.3) or an array literal (§4.2), whose type
-// type_check_all_functions recorded before any function's.
-fn untyped_global_ty(db: CompilerDb&, sym: i32) -> TypeDesc {
+// A global without a written type is what its initializer is, as
+// type_check_all_functions recorded it before any function's: an integer
+// constant expression (IntLit) is a named constant, which each use adapts
+// (goose_spec.md §3.1); a float one an f64 that adapts as a float literal
+// does (§6.3); anything else the type of its value (a string, a bool, a
+// cast's type, a struct, an enum, an array literal's, §4.2). Unknown where
+// the sema does not infer it, never assumed an integer.
+fn untyped_global_ty(db: const CompilerDb&, sym: i32) -> TypeDesc {
     let decl = db.symbols[sym].decl_node;
     let rhs = if decl >= 0 && decl < db.nodes.len { db.nodes[decl].first } else { -1 };
-    guard rhs >= 0 && rhs < db.nodes.len else { return prim_ty(TyKind.IntLit); }
-    let rk = db.nodes[rhs].kind;
-    if rk == AstKind.StringLit { return infer_string_lit_ty(db, rhs); }
-    if rk == AstKind.BoolLit { return prim_ty(TyKind.Bool); }
-    if rk == AstKind.FloatLit || is_float_ty(db.nodes[rhs].ty_kind) { return prim_ty(TyKind.F64); }
-    guard rk == AstKind.ArrayLit else { return prim_ty(TyKind.IntLit); }
+    guard rhs >= 0 && rhs < db.nodes.len else { return unknown_ty(); }
+    if db.nodes[rhs].kind == AstKind.FloatLit || is_float_ty(db.nodes[rhs].ty_kind) { return prim_ty(TyKind.F64); }
     return recorded_const_ty(db, rhs);
+}
+
+// A `let` or `const` global's type: the written one, else its initializer's
+// (untyped_global_ty).
+fn const_value_desc(db: const CompilerDb&, sym: i32) -> TypeDesc {
+    let tsp = db.symbols[sym].type_span;
+    guard trim_ascii_ws(text_of(db, tsp)).len == 0 else { return parse_type_desc(db, text_of(db, tsp), tsp.file_id); }
+    return untyped_global_ty(db, sym);
 }
 
 fn infer_ident_ty(db: CompilerDb&, ctx: const TypeCtx&, node_id: i32) -> TypeDesc {
@@ -820,6 +841,107 @@ fn infer_bin_expr(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, expected: TypeDe
         return record_node_ty(db, node_id, prim_ty(TyKind.Unsupported));
     }
     return record_node_ty(db, node_id, prim_ty(uni));
+}
+
+// How a function's parameters take a call's arguments, by the arguments'
+// types: 2 exactly, 1 by an implicit conversion or a literal, 0 not at all.
+// The plan resolution (find_plan_by_node) and the typing of a call's
+// arguments (pick_call_overload) choose among same-arity overloads by it.
+fn plan_param_sig_score(db: const CompilerDb&, fn_node: i32, call_node: i32) -> i32 {
+    var p = db.nodes[fn_node].first;
+    var a = db.nodes[call_node].first;
+    var score: i32 = 2;
+    for step in db.nodes.len {
+        let has_p = p >= 0 && p < db.nodes.len && db.nodes[p].kind == AstKind.ParamDecl;
+        let has_a = a >= 0 && a < db.nodes.len;
+        if !has_p && !has_a { return score; }
+        // A parameter the call leaves to its default (goose_spec.md §7.1).
+        if has_p && !has_a { return if (db.nodes[p].extra_flags & PARAM_FLAG_HAS_DEFAULT) != 0 { score } else { 0 }; }
+        if has_p != has_a { return 0; }
+        let ptd = parse_type_desc(db, text_of(db, db.nodes[p].aux_span), db.nodes[p].aux_span.file_id);
+        let aty = db.nodes[a].ty_kind;
+        // Which struct or enum, where both sides know it: overloads on
+        // `const Tea&` and `const Xtea&` differ only there.
+        let asym = db.nodes[a].ty_sym;
+        if (aty == TyKind.Struct || aty == TyKind.Enum || aty == TyKind.Variant) && ptd.kind == aty && asym >= 0 && ptd.sym_id >= 0 && asym != ptd.sym_id {
+            return 0;
+        }
+        let aak = db.nodes[a].array_kind;
+        if aak != ArrayKind.None && ptd.array_kind != ArrayKind.None {
+            if ptd.array_kind != aak {
+                if ptd.array_kind == ArrayKind.Slice { score = 1; }
+                else { return 0; }
+            } else if ptd.array_kind == ArrayKind.Fixed && ptd.static_len >= 0 && db.nodes[a].arr_len >= 0 && ptd.static_len != db.nodes[a].arr_len {
+                return 0;
+            }
+        }
+        if db.nodes[a].kind == AstKind.IntLit || aty == TyKind.Unknown || aty == TyKind.IntLit {
+            score = 1;
+        } else if ptd.kind != aty {
+            if (is_int_ty(ptd.kind) && can_implicitly_widen(aty, ptd.kind)) || (is_float_ty(ptd.kind) && (is_int_ty(aty) || aty == TyKind.F32)) {
+                score = 1;
+            } else {
+                return 0;
+            }
+        }
+        p = db.nodes[p].next;
+        a = db.nodes[a].next;
+    }
+    return score;
+}
+
+// The head of the overload chain a call's name resolves to, as
+// find_fn_decl_in_file_argc resolves it, or -1.
+fn call_overload_head(db: const CompilerDb&, file_id: i32, name: const u8[:]) -> i32 {
+    if slice_starts_with(name, "::") && name.len > 2 { return find_symbol_global(db, name[2..]); }
+    var resolved: u8[>..] = [];
+    if resolve_ns_alias_dyn(db, file_id, name, resolved) { return find_symbol(db, resolved[..]); }
+    return find_symbol(db, name);
+}
+
+// The function a call's arguments are typed against. `first` takes them
+// (find_fn_decl_in_file_argc); where other overloads of that arity differ
+// by their parameters' types, the arguments' own types pick one as the plan
+// resolution picks it (plan_param_sig_score): the exact match, else the one
+// match by implicit conversion, else `first`. Typed against the first, an
+// f32 argument of `fract(x: f64)`/`fract(x: f32)` was converted to f64.
+recursive fn pick_call_overload(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, first: i32, argc: i32) -> i32 {
+    guard first >= 0 else { return first; }
+    var cands: i32[..16] = [];
+    var cur = call_overload_head(db, db.nodes[node_id].span.file_id, trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+    for step in db.symbols.len {
+        guard cur >= 0 && cur < db.symbols.len else { break; }
+        let d = db.symbols[cur].decl_node;
+        if db.symbols[cur].kind == SymKind.FnSym && fn_accepts_argc(db, d, argc) && cands.len < cands.cap {
+            cands.push(d);
+        }
+        let nxt = db.symbols[cur].next_overload;
+        guard nxt > cur else { break; }
+        cur = nxt;
+    }
+    guard cands.len >= 2 else { return first; }
+    var a = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard a >= 0 && a < db.nodes.len else { break; }
+        infer_expr(db, ctx, a, unknown_ty());
+        a = db.nodes[a].next;
+    }
+    var exact:   i32 = -1;
+    var exact_n: i32 = 0;
+    var widen:   i32 = -1;
+    var widen_n: i32 = 0;
+    for ci in cands.len {
+        let sc = plan_param_sig_score(db, cands[ci], node_id);
+        if sc == 2 {
+            exact = cands[ci];
+            exact_n = inc_i32(exact_n);
+        } else if sc == 1 {
+            widen = cands[ci];
+            widen_n = inc_i32(widen_n);
+        }
+    }
+    if exact_n == 1 { return exact; }
+    return if exact_n == 0 && widen_n == 1 { widen } else { first };
 }
 
 fn infer_call_args(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, fn_node: i32) {
@@ -991,7 +1113,7 @@ fn infer_call_expr(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, expected: TypeD
         if handled { return btd; }
     }
     let argc = count_call_args(db, node_id);
-    let fn_node = find_fn_decl_in_file_argc(db, db.nodes[node_id].span.file_id, name, argc);
+    let fn_node = pick_call_overload(db, ctx, node_id, find_fn_decl_in_file_argc(db, db.nodes[node_id].span.file_id, name, argc), argc);
     if fn_node < 0 && db.nodes[node_id].kind == AstKind.CallExpr {
         if is_minmax_builtin(name) && argc == 2 {
             return infer_minmax_call(db, ctx, node_id, expected);
@@ -1785,10 +1907,42 @@ fn type_multi_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, lhs: con
     }
 }
 
+// The name a place starts with: `gp` of `gp.x`, `buf` of `buf[i]`.
+fn place_root_name(t: const u8[:]) -> const u8[:] {
+    let s = trim_ascii_ws(t);
+    var n: i64 = 0;
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == ':';
+        if !ok { break; }
+        n = inc_i64(n);
+    }
+    return s[..n];
+}
+
+// The first target of an assignment that writes a global variable, a place
+// whose root no local binds and names one (`counter += 1`, `gp.x = 3`,
+// `buf[0] = 1`); "" if none.
+fn assign_global_target(db: const CompilerDb&, ctx: const TypeCtx&, node_id: i32) -> const u8[:] {
+    let fid = db.nodes[node_id].span.file_id;
+    var rest = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+    for step in inc_i64(rest.len) {
+        let part, tail, has_comma = split_at_str(rest, ",");
+        let root = place_root_name(part);
+        let sym = if root.len > 0 && find_local(db, ctx, root) < 0 { find_symbol_in_file(db, fid, root) } else { -1 };
+        if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && db.symbols[sym].is_var { return root; }
+        if !has_comma { break; }
+        rest = tail;
+    }
+    return "";
+}
+
 fn type_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32) {
     let lhs = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     let op = db.nodes[node_id].op_tok;
     let rhs = db.nodes[node_id].first;
+    if assign_global_target(db, ctx, node_id).len > 0 {
+        db.nodes[node_id].flags = db.nodes[node_id].flags | ASSIGN_FLAG_GLOBAL;
+    }
     if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 {
         type_index_assign_stmt(db, ctx, node_id, op, rhs);
         return;
@@ -2112,7 +2266,12 @@ fn type_check_const_and_struct(db: CompilerDb&, cur: i32) {
     }
 }
 
-fn type_check_all_functions(db: CompilerDb&) {
+// Types every global's initializer and struct field default; true if an
+// initializer's type changed. A field default, a size or a pattern may name
+// a constant declared after it (goose_spec.md §11.1), whose type the next
+// pass has.
+fn type_check_globals_pass(db: CompilerDb&) -> bool {
+    var changed = false;
     for fi in db.files.len {
         let mod_id = db.files[fi].root_node;
         guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
@@ -2121,10 +2280,21 @@ fn type_check_all_functions(db: CompilerDb&) {
             guard cur >= 0 && cur < db.nodes.len else { break; }
             let k = db.nodes[cur].kind;
             if k == AstKind.ConstDecl || k == AstKind.LetDecl || k == AstKind.StructDecl {
+                let rhs = if k == AstKind.StructDecl { -1 } else { db.nodes[cur].first };
+                let before = if rhs >= 0 { db.nodes[rhs].ty_kind } else { TyKind.Unknown };
+                let before_sym = if rhs >= 0 { db.nodes[rhs].ty_sym } else { -1 };
                 type_check_const_and_struct(db, cur);
+                if rhs >= 0 && (db.nodes[rhs].ty_kind != before || db.nodes[rhs].ty_sym != before_sym) { changed = true; }
             }
             cur = db.nodes[cur].next;
         }
+    }
+    return changed;
+}
+
+fn type_check_all_functions(db: CompilerDb&) {
+    for pass in 8 {
+        if !type_check_globals_pass(db) { break; }
     }
     for fi in db.files.len {
         let mod_id = db.files[fi].root_node;
