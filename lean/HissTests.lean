@@ -33,6 +33,8 @@ import HissTests.Gen.LeanNames
 import HissTests.LeanNamesProps
 import HissTests.Gen.ReportDrops
 import HissTests.ReportDropsProps
+import HissTests.Gen.Externs
+import HissTests.ExternsProps
 import HissTests.Gen.EvaluationOrder
 import HissTests.EvaluationOrderProps
 import HissTests.Gen.LimitedArrays
