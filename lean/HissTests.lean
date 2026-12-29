@@ -33,3 +33,5 @@ import HissTests.Gen.ReportDrops
 import HissTests.ReportDropsProps
 import HissTests.Gen.Externs
 import HissTests.ExternsProps
+import HissTests.Gen.ArrayResults
+import HissTests.ArrayResultsProps
