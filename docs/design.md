@@ -151,6 +151,32 @@ emitted code preserves exact Goose evaluation order. `defer` lowering uses a
 growable watermarked stack so nested blocks, `break`, `continue`, `return`, and
 tail expressions execute defers LIFO without leaking across sibling branches.
 
+## Files read following imports
+
+A Goose program is compiled whole: `import a.b;` loads `a/b.goose` into the
+program, and a name resolves over every file loaded, an import giving the
+importing file no names the other files lack (`docs/goose_spec.md` §11.1,
+goose's `docs/design/namespaces.md`). With `--follow-imports` hiss reads the
+target and what it imports, as goose resolves each import (the importing
+file's package, a declared package's module, std's aside). A file can also
+name what none of its imports declares, which then compiles only in a
+program loading the declaration some other way: gslib's
+`compress/lzma.goose` names `xz.goose`'s `Sha256` and `XzStage` and imports
+`compress` alone, and every program importing it imports `compress.xz` too.
+So, for each type a declaration of a file read names (a struct field's, an
+enum payload's, a type alias's, a function parameter's or result's) that no
+file read declares where goose looks (the file's namespace, then the global
+one; a qualified name in its namespace), hiss reads the file of the packages
+it reads that declares it there, with what that file imports, and looks
+again (`load_needed_type_files`): every program compiling the target loads
+that file. Only where exactly one file declares it, and that file is no
+program (no `main`), counting a package's files as goose does (every
+`.goose` under its root but in the directories its sidecar excludes and those
+with a sidecar of their own); never for a type the standard library declares
+(`STD_TYPES`), which hiss does not read and a program may take instead.
+Each file alone, or for a name only a function body uses, nothing more is
+read.
+
 ## Repository layout for downstream proofs
 
 `hiss` keeps `lean/Hiss/` (core Prelude and tests), `lean/HissTests/` (golden

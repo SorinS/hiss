@@ -12,7 +12,7 @@ semantics (`docs/goose_spec.md` §6.2, §6.3, §10.4) are default, with opt-in
 | `config/loader.goose` | `Config` struct (`debug_mode`, `follow_imports`) and bounded string helpers |
 | `frontend/lexer.goose` | Comment-stripping Goose lexer with 1-based line:col spans |
 | `frontend/parser.goose` | Precedence-climbing Goose parser (`for`, `match`, struct defaults, `..`, §6.1) |
-| `frontend/imports.goose` | Import graph resolver and `add_source_text` in-memory entry point |
+| `frontend/imports.goose` | Import graph resolver, the package files a program loads for a type no import declares, and `add_source_text` in-memory entry point |
 | `frontend/hir.goose` | Symbol registration, cast target classification, function metadata |
 | `sema/types.goose` | Type inference, §6.1 unification, and §6.3 implicit integer widening (`coerce_ty`) |
 | `sema/aborts.goose` | Validator, `--fn` closure, cycle check, may-abort fixpoint, topo sort |
