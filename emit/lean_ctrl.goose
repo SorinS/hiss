@@ -1395,6 +1395,11 @@ fn write_unary_inline(
         out.append(")");
         return;
     }
+    // `&x` read as a value is its pointee (goose_spec.md §3.8).
+    if op == TOK_AMP {
+        write_inline_expr(db, st, sub, out, paren);
+        return;
+    }
     if paren { out.append("("); }
     out.append(if op == TOK_MINUS { "-" } else if op == TOK_BANG { "!" } else { "~~~" });
     if op == TOK_TILDE && (sub_k == AstKind.IntLit || sub_k == AstKind.CharLit) {
@@ -2294,6 +2299,10 @@ recursive fn lower_unary_expr(
         bapp(ec, act, sv[..]);
         bapp(ec, act, ")");
         finish_lowered(out, ec, depth, act[..], raw);
+        return;
+    }
+    if op == TOK_AMP {
+        bapp(ec, raw, sv[..]);
         return;
     }
     bapp(ec, raw, if op == TOK_MINUS { "(-(" } else if op == TOK_BANG { "(!(" } else { "(~~~(" });

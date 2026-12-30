@@ -90,6 +90,14 @@ static roots per specialization (`goose --export-facts` exposes `mut_params`).
 - Where roots merge or are inexact, fall back to an explicit memory map keyed
   by region slot.
 
+Today a reference bound to a variable (`let r = &c`, `let r: const i64& = c`,
+or a variable-size variable bound without a written type; §3.8, §4.1) is
+written as a copy of what it names, and `&x` read as a value as `x`. The copy
+means what Goose means while neither it nor that storage is written, so a
+write through the binding ("write through reference binding r"), or to the
+storage after the binding in its block ("write to the referent of reference
+binding r"), skips the function.
+
 ## Short-circuit and conditional lowering
 
 Lean's `do` elaborator hoists `(← e)` actions out of `&&`, `||`, and `if`

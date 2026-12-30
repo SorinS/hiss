@@ -1851,14 +1851,47 @@ fn node_is_nonfixed(db: const CompilerDb&, node_id: i32) -> bool {
     return tk == TyKind.Struct && struct_is_nonfixed(db, db.nodes[node_id].ty_sym, 0);
 }
 
+// Whether a statement after `node_id` in its block, or anything within one,
+// writes the variable `name`.
+fn later_writes_root(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, name: const u8[:]) -> bool {
+    var cur = db.nodes[node_id].next;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if subtree_writes_root(db, st, cur, name, WRITES_ANY_ASSIGN) { return true; }
+        cur = db.nodes[cur].next;
+    }
+    return false;
+}
+
+// Whether a statement after the reference binding `node_id` writes the
+// storage it names: the variable at the root of the place it binds (`c`,
+// `p` of `p.x`, `xs` of `xs[i]`), or any variable read by a construct that
+// chooses the place (`if b { x } else { y }`).
+fn later_writes_referent(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, target: i32) -> bool {
+    let root = place_root(db, target);
+    if root >= 0 { return later_writes_root(db, st, node_id, trim_ascii_ws(text_of(db, db.nodes[root].span))); }
+    var cur = target;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if db.nodes[cur].kind == AstKind.Ident && later_writes_root(db, st, node_id, trim_ascii_ws(text_of(db, db.nodes[cur].span))) {
+            return true;
+        }
+        cur = advance_preorder(db, target, cur);
+    }
+    return false;
+}
+
 // A `let` or `var` that names another variable's storage (goose_spec.md
 // §4.1), which hiss writes as a copy:
 // - a view: a slice of an array, or a copy of a slice variable or field; a
 //   write into its elements reaches the array (assigning it another slice
 //   does not). An element assigned through a slice expression's binding is
 //   refused already, as a field or index assignment (sema/types.goose).
-// - a reference: taken with `&`, or a variable-size variable, field or
-//   element bound without a written type; every write reaches the original.
+// - a reference (§3.8): taken with `&`, bound to a variable of a reference
+//   type (`let r: const i64& = c`), or a variable-size variable, field or
+//   element bound without a written type. Every write through it reaches
+//   the storage it names, and every write to that storage while it is
+//   live reaches it: the copy would keep the value it was bound to.
 fn check_reference_binding(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
     let rhs = db.nodes[node_id].first;
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
@@ -1867,12 +1900,18 @@ fn check_reference_binding(db: const CompilerDb&, st: const AnalysisState&, plan
     let is_place = rk == AstKind.Ident || rk == AstKind.FieldExpr || rk == AstKind.IndexExpr;
     let is_slice_copy = is_place && db.nodes[rhs].array_kind == ArrayKind.Slice;
     let is_addr = rk == AstKind.UnaryExpr && db.nodes[rhs].op_tok == TOK_AMP;
-    let has_ann = trim_ascii_ws(text_of(db, db.nodes[node_id].aux_span)).len > 0;
-    let is_ref = is_addr || (!has_ann && is_place && node_is_nonfixed(db, rhs));
+    let ann = trim_ascii_ws(text_of(db, db.nodes[node_id].aux_span));
+    let ann_ref = ann.len > 0 && parse_type_desc(db, ann, db.nodes[node_id].aux_span.file_id).is_ref;
+    let is_ref = is_addr || ann_ref || (ann.len == 0 && is_place && node_is_nonfixed(db, rhs));
     let assigns = if is_ref { WRITES_ANY_ASSIGN } else if is_slice_copy { WRITES_INTO } else { WRITES_NO_ASSIGN };
     guard is_ref || is_slice_copy || rk == AstKind.SliceExpr else { return true; }
-    guard subtree_writes_root(db, st, plan.body_node, name, assigns) else { return true; }
-    mark_skip_callee(plan, "write through reference binding ", name, db.nodes[node_id].span);
+    if subtree_writes_root(db, st, plan.body_node, name, assigns) {
+        mark_skip_callee(plan, "write through reference binding ", name, db.nodes[node_id].span);
+        return false;
+    }
+    let target = if is_addr { db.nodes[rhs].first } else { rhs };
+    guard is_ref && later_writes_referent(db, st, node_id, target) else { return true; }
+    mark_skip_callee(plan, "write to the referent of reference binding ", name, db.nodes[node_id].span);
     return false;
 }
 
