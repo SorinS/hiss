@@ -30,4 +30,7 @@ def long : Array UInt8 := Array.replicate 300 97
 -- goose run: `generic 3 -1`.
 #guard put_generic #[97, 98, 99] == .ok 3 && put_generic #[97, 98, 99, 100, 101] == .ok (-1)
 
+-- goose run: `over true false`: u64.max against the capacity, unsigned.
+#guard over 18446744073709551615 #[1, 2, 3] == true && over 3 #[1, 2, 3] == false
+
 end HissTests.LimitedCapacityProps

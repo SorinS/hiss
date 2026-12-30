@@ -7,6 +7,7 @@
 // CHECK: config true 2 false 0
 // CHECK: caps 1604 53
 // CHECK: generic 3 -1
+// CHECK: over true false
 
 // `.cap` of a limited array of static capacity, `T[..k]`, is k (goose_spec.md
 // §3.3): hiss writes it where the receiver is a variable or a field of one,
@@ -50,6 +51,9 @@ fn local_cap() -> i64 {
     return b.cap * 10 + b.len;
 }
 
+// A u64 against a `.cap`: unsigned, the capacity converted (§6.1).
+fn over(x: u64, b: u8[..8]) -> bool { return x > b.cap || b.len > 8; }
+
 // A generic function's instance at a limited array.
 fn put_any<A>(out: A&, s: const u8[:]) -> bool {
     out.clear();
@@ -78,4 +82,6 @@ fn main() {
     print("config ", ok1, " ", c1.user.len, " ", ok2, " ", c2.user.len);
     print("caps ", caps(), " ", local_cap());
     print("generic ", put_generic("abc"), " ", put_generic("abcde"));
+    let big = (0 - 1) as! u64;
+    print("over ", over(big, b), " ", over(3, b));
 }
