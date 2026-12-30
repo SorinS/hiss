@@ -2244,6 +2244,392 @@ fn write_call_target_buf(
     }
 }
 
+// Places written back (goose_spec.md §2, §7.2): a variable followed by
+// fields, elements and, for a slice given to a mutable slice parameter, a
+// range. emit/lean.goose writes place assignments with these, and calls
+// write the places they give to mutable parameters back with them
+// (emit_place_arg).
+
+// The kinds of a place's steps: a field (the step is its FieldExpr), an
+// element (its index), a range (its SliceExpr: a slice given to a mutable
+// slice parameter, emit_place_arg).
+const PSTEP_FIELD: u8 = 0;
+const PSTEP_INDEX: u8 = 1;
+const PSTEP_RANGE: u8 = 2;
+
+// The steps of a place after its variable, in order, `kinds` saying what
+// each is; returns the variable's identifier, or -1 for a place rooted
+// elsewhere.
+recursive fn collect_place_steps(db: const CompilerDb&, node_id: i32, kinds: u8[>..]&, steps: i32[>..]&) -> i32 {
+    guard node_id >= 0 && node_id < db.nodes.len else { return -1; }
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.Ident { return node_id; }
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr else { return -1; }
+    let base = db.nodes[node_id].first;
+    let root = collect_place_steps(db, base, kinds, steps);
+    kinds.push(if k == AstKind.IndexExpr { PSTEP_INDEX } else { PSTEP_FIELD });
+    steps.push(if k == AstKind.IndexExpr && base >= 0 { db.nodes[base].next } else { node_id });
+    return root;
+}
+
+// `let _hN ← e`, or `let _hN := e` for a term (`bind` false); `_hN` goes
+// to `tmp`.
+fn write_held(ec: EmitCtx&, e: const u8[:], bind: bool, depth: i32, out: u8[>..]&, tmp: u8[..64]&) {
+    write_tmp_name(ec, tmp);
+    write_indent(out, depth);
+    out.append("let ");
+    out.append(tmp[..]);
+    out.append(if bind { " ← " } else { " := " });
+    out.append(e);
+    out.append("\n");
+}
+
+// The value each step of a place applies to, as it is now: the variable,
+// a field of a value before it, an element read once (`let _hN ←
+// Hiss.get xs (i)`) for a step after it; appended to the `c_` list. The
+// `iv_` list holds each element's or range's operands, `(i)` or `(lo)
+// (hi)`.
+fn write_place_containers(
+    db:      const CompilerDb&,
+    ec:      EmitCtx&,
+    root:    i32,
+    kinds:   const u8[:],
+    steps:   const i32[:],
+    iv_buf:  const u8[:],
+    iv_offs: const i32[:],
+    iv_lens: const i32[:],
+    depth:   i32,
+    out:     u8[>..]&,
+    c_buf:   u8[>..]&,
+    c_offs:  i32[>..]&,
+    c_lens:  i32[>..]&,
+) {
+    var cur: u8[>..] = [];
+    write_lean_ident(cur, text_of(db, db.nodes[root].span));
+    for k in steps.len {
+        push_str_list(c_buf, c_offs, c_lens, cur[..]);
+        guard k < dec_i64(steps.len) else { break; }
+        if kinds[k] == PSTEP_INDEX {
+            var get: u8[>..] = [];
+            get.append("Hiss.get ");
+            get.append(cur[..]);
+            get.append(" ");
+            get.append(get_str_list(iv_buf, iv_offs, iv_lens, k));
+            var tmp: u8[..64] = [];
+            write_held(ec, get[..], true, depth, out, tmp);
+            cur.clear();
+            cur.append(tmp[..]);
+        } else {
+            cur.append(".");
+            write_lean_member_ident(cur, trim_ascii_ws(text_of(db, db.nodes[steps[k]].aux_span)));
+        }
+    }
+}
+
+// Writes `nv` into a place, from the place up to its variable, through the
+// values its steps apply to (write_place_containers): each element with
+// Hiss.set, a range with Hiss.putRange, each field with `{ s with f := v }`.
+fn write_place_back(
+    db:      const CompilerDb&,
+    ec:      EmitCtx&,
+    kinds:   const u8[:],
+    steps:   const i32[:],
+    iv_buf:  const u8[:],
+    iv_offs: const i32[:],
+    iv_lens: const i32[:],
+    c_buf:   const u8[:],
+    c_offs:  const i32[:],
+    c_lens:  const i32[:],
+    nv:      const u8[:],
+    depth:   i32,
+    out:     u8[>..]&,
+) {
+    var val: u8[>..] = [];
+    val.append(nv);
+    for j in steps.len {
+        let k = sub_i64(dec_i64(steps.len), j);
+        let c = get_str_list(c_buf, c_offs, c_lens, k);
+        if kinds[k] != PSTEP_FIELD {
+            var set: u8[>..] = [];
+            set.append(if kinds[k] == PSTEP_INDEX { "Hiss.set " } else { "Hiss.putRange " });
+            set.append(c);
+            set.append(" ");
+            set.append(get_str_list(iv_buf, iv_offs, iv_lens, k));
+            set.append(" (");
+            set.append(val[..]);
+            set.append(")");
+            if k == 0 {
+                write_indent(out, depth);
+                out.append(c);
+                out.append(" := (← ");
+                out.append(set[..]);
+                out.append(")\n");
+                return;
+            }
+            var tmp: u8[..64] = [];
+            write_held(ec, set[..], true, depth, out, tmp);
+            val.clear();
+            val.append(tmp[..]);
+        } else {
+            var upd: u8[>..] = [];
+            upd.append("{ ");
+            upd.append(c);
+            upd.append(" with ");
+            write_lean_member_ident(upd, trim_ascii_ws(text_of(db, db.nodes[steps[k]].aux_span)));
+            upd.append(" := ");
+            upd.append(val[..]);
+            upd.append(" }");
+            val.clear();
+            val.append(upd[..]);
+        }
+    }
+    write_indent(out, depth);
+    out.append(get_str_list(c_buf, c_offs, c_lens, 0));
+    out.append(" := ");
+    out.append(val[..]);
+    out.append("\n");
+}
+
+// Place arguments (goose_spec.md §2, §7.2): a field, an element or a
+// sub-slice of a variable given to a mutable parameter (`f(s.x)`,
+// `f(a[i])`, `f(buf[lo..hi])`). Goose binds the parameter to the place,
+// resolved where the argument is evaluated (each index and bound once, in
+// order, and checked), and the callee reads and writes it there. hiss
+// evaluates the indexes and bounds there, holding in a temporary one that
+// reads through `←` or reads what the call writes (a later argument, or a
+// variable the call writes back); checks them there where a later argument
+// may abort otherwise than out of bounds; passes the place's value as it is
+// at the call; and writes what the callee gives back into the place after
+// the call, through the same indexes and bounds (a range with
+// Hiss.putRange).
+
+// Whether a call's `i`-th argument `arg` is a place given to a mutable
+// parameter (emit_place_arg).
+fn is_place_arg(db: const CompilerDb&, st: const AnalysisState&, call: i32, arg: i32, i: i32) -> bool {
+    let k = db.nodes[arg].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr || k == AstKind.SliceExpr else { return false; }
+    var p = mut_ref_call_params(db, st, call);
+    for step in i {
+        guard p >= 0 && p < db.nodes.len else { return false; }
+        p = db.nodes[p].next;
+    }
+    return p >= 0 && p < db.nodes.len && db.nodes[p].kind == AstKind.ParamDecl && is_mut_ref_param_node(db, p);
+}
+
+// The steps of a place argument (collect_place_steps), a sub-slice's range
+// its last.
+fn place_arg_steps(db: const CompilerDb&, arg: i32, kinds: u8[>..]&, steps: i32[>..]&) -> i32 {
+    guard db.nodes[arg].kind == AstKind.SliceExpr else { return collect_place_steps(db, arg, kinds, steps); }
+    let root = collect_place_steps(db, db.nodes[arg].first, kinds, steps);
+    kinds.push(PSTEP_RANGE);
+    steps.push(arg);
+    return root;
+}
+
+// An index or a bound of a place argument as a term, into `t`, held in a
+// temporary where it reads through `←` or reads what the call writes. It
+// needs no statements of its own (sema/aborts.goose, place_arg_problem).
+fn write_place_arg_term(db: const CompilerDb&, st: const AnalysisState&, ec: EmitCtx&, call: i32, node: i32, depth: i32, out: u8[>..]&, t: u8[>..]&) {
+    t.clear();
+    write_inline_expr(db, st, node, t, false);
+    guard slice_find(t[..], "←") >= 0 || operand_read_before_write(db, st, node, call, false) else { return; }
+    var tmp: u8[..64] = [];
+    write_held(ec, t[..], false, depth, out, tmp);
+    t.clear();
+    t.append(tmp[..]);
+}
+
+// A bound of a sub-slice of the array `c`, into `opnd`: `n` (from the end,
+// `^n`, with `neg`), or `dflt` where the slice leaves it out
+// (write_slice_inline).
+fn write_place_arg_bound(db: const CompilerDb&, st: const AnalysisState&, ec: EmitCtx&, call: i32, n: i32, neg: bool, c: const u8[:], dflt: const u8[:], depth: i32, out: u8[>..]&, opnd: u8[>..]&) {
+    guard n >= 0 else {
+        opnd.append(dflt);
+        return;
+    }
+    var t: u8[>..] = [];
+    write_place_arg_term(db, st, ec, call, n, depth, out, t);
+    guard neg else {
+        opnd.append(t[..]);
+        return;
+    }
+    opnd.append("(Hiss.len ");
+    opnd.append(c);
+    opnd.append(") - ");
+    opnd.append(t[..]);
+}
+
+// Whether an argument after `arg` may abort otherwise than out of bounds.
+fn later_args_may_abort(db: const CompilerDb&, st: const AnalysisState&, arg: i32) -> bool {
+    var a = db.nodes[arg].next;
+    for step in db.nodes.len {
+        guard a >= 0 && a < db.nodes.len else { return false; }
+        if subtree_may_abort_besides_bounds(db, st, a) { return true; }
+        a = db.nodes[a].next;
+    }
+    return false;
+}
+
+// Writes a place argument of the call `call` where it is evaluated: its
+// indexes and bounds, each as an operand (`(i)`, `(lo) (hi)`; an empty
+// entry for a field) appended to the `iv_` list; checks of them where a
+// later argument may abort otherwise than out of bounds; and appends to
+// `val` the place's value as the call reads it (`(← Hiss.get xs (i))`,
+// `(← Hiss.slice buf (lo) (hi))`).
+fn emit_place_arg(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    ec:      EmitCtx&,
+    call:    i32,
+    arg:     i32,
+    depth:   i32,
+    out:     u8[>..]&,
+    iv_buf:  u8[>..]&,
+    iv_offs: i32[>..]&,
+    iv_lens: i32[>..]&,
+    val:     u8[>..]&,
+) {
+    var kinds: u8[>..]  = [];
+    var steps: i32[>..] = [];
+    let root = place_arg_steps(db, arg, kinds, steps);
+    guard root >= 0 else {
+        ec_set_err(ec, "argument place");
+        return;
+    }
+    let check = later_args_may_abort(db, st, arg);
+    var cur: u8[>..] = [];
+    write_lean_ident(cur, text_of(db, db.nodes[root].span));
+    for k in steps.len {
+        if kinds[k] == PSTEP_FIELD {
+            push_str_list(iv_buf, iv_offs, iv_lens, "");
+            cur.append(".");
+            write_lean_member_ident(cur, trim_ascii_ws(text_of(db, db.nodes[steps[k]].aux_span)));
+            continue;
+        }
+        var opnd: u8[>..] = [];
+        if kinds[k] == PSTEP_INDEX {
+            var t: u8[>..] = [];
+            write_place_arg_term(db, st, ec, call, steps[k], depth, out, t);
+            opnd.append("(");
+            opnd.append(t[..]);
+            opnd.append(")");
+        } else {
+            let flags = db.nodes[steps[k]].flags;
+            let _, lo_n, hi_n = slice_bound_nodes(db, steps[k]);
+            var len: u8[>..] = [];
+            len.append("(Hiss.len ");
+            len.append(cur[..]);
+            len.append(")");
+            opnd.append("(");
+            write_place_arg_bound(db, st, ec, call, lo_n, (flags & SLICE_FLAG_NEG_LO) != 0, cur[..], "0", depth, out, opnd);
+            opnd.append(") (");
+            write_place_arg_bound(db, st, ec, call, hi_n, (flags & SLICE_FLAG_NEG_HI) != 0, cur[..], len[..], depth, out, opnd);
+            opnd.append(")");
+        }
+        push_str_list(iv_buf, iv_offs, iv_lens, opnd[..]);
+        let read = if kinds[k] == PSTEP_INDEX { "Hiss.get " } else { "Hiss.slice " };
+        if check {
+            // Goose checks the place where it resolves it, before an
+            // argument after it runs (`let _ ← Hiss.view` checks a range as
+            // Hiss.slice does).
+            write_indent(out, depth);
+            out.append(if kinds[k] == PSTEP_INDEX { "Hiss.checkIndex " } else { "let _ ← Hiss.view " });
+            out.append(cur[..]);
+            out.append(" ");
+            out.append(opnd[..]);
+            out.append("\n");
+        }
+        var wrapped: u8[>..] = [];
+        wrapped.append("(← ");
+        wrapped.append(read);
+        wrapped.append(cur[..]);
+        wrapped.append(" ");
+        wrapped.append(opnd[..]);
+        wrapped.append(")");
+        cur.clear();
+        cur.append(wrapped[..]);
+    }
+    val.append(cur[..]);
+}
+
+// Writes `tmp`, what the callee gives back for a place argument, into the
+// place, through the operands emit_place_arg put at `start` in the `iv_`
+// list, the arrays and structs on the way read as the call left them.
+fn write_place_arg_back(
+    db:      const CompilerDb&,
+    ec:      EmitCtx&,
+    arg:     i32,
+    iv_buf:  const u8[:],
+    iv_offs: const i32[:],
+    iv_lens: const i32[:],
+    start:   i64,
+    tmp:     const u8[:],
+    depth:   i32,
+    out:     u8[>..]&,
+) {
+    var kinds: u8[>..]  = [];
+    var steps: i32[>..] = [];
+    let root = place_arg_steps(db, arg, kinds, steps);
+    let end = add_i64(start, steps.len);
+    guard root >= 0 && start >= 0 && end <= iv_offs.len && end <= iv_lens.len else {
+        ec_set_err(ec, "argument place");
+        return;
+    }
+    var c_buf:  u8[>..]  = [];
+    var c_offs: i32[>..] = [];
+    var c_lens: i32[>..] = [];
+    write_place_containers(db, ec, root, kinds[..], steps[..], iv_buf, iv_offs[start..end], iv_lens[start..end], depth, out, c_buf, c_offs, c_lens);
+    write_place_back(db, ec, kinds[..], steps[..], iv_buf, iv_offs[start..end], iv_lens[start..end], c_buf[..], c_offs[..], c_lens[..], tmp, depth, out);
+}
+
+// emit_place_arg for a call lower_call_expr writes, into its fixed buffers:
+// the value goes to `call_buf`, the operands to the `iv_` list, and the
+// argument and where its operands start to `nodes` and `starts`.
+fn lower_place_arg(
+    db:       const CompilerDb&,
+    st:       const AnalysisState&,
+    ec:       EmitCtx&,
+    call:     i32,
+    arg:      i32,
+    depth:    i32,
+    out:      u8[>..]&,
+    call_buf: u8[..4096]&,
+    iv_buf:   u8[..4096]&,
+    iv_offs:  i32[..64]&,
+    iv_lens:  i32[..64]&,
+    nodes:    i32[..16]&,
+    starts:   i32[..16]&,
+) {
+    var b:  u8[>..]  = [];
+    var os: i32[>..] = [];
+    var ls: i32[>..] = [];
+    var pv: u8[>..]  = [];
+    emit_place_arg(db, st, ec, call, arg, depth, out, b, os, ls, pv);
+    guard nodes.len < nodes.cap && add_i64(iv_offs.len, os.len) <= iv_offs.cap else {
+        ec.buf_overflow = true;
+        return;
+    }
+    nodes.push(arg);
+    starts.push(iv_offs.len as i32);
+    for i in os.len {
+        iv_offs.push(add_i32(iv_buf.len as i32, os[i]));
+        iv_lens.push(ls[i]);
+    }
+    bapp(ec, iv_buf, b[..]);
+    bapp(ec, call_buf, " (");
+    bapp(ec, call_buf, pv[..]);
+    bapp(ec, call_buf, ")");
+}
+
+// Where emit_place_arg put the operands of the place argument `arg` among
+// a call's (`pa_nodes`, `pa_starts`), or -1.
+fn place_arg_start(pa_nodes: const i32[:], pa_starts: const i32[:], arg: i32) -> i64 {
+    for n, i in pa_nodes {
+        if n == arg && i < pa_starts.len { return pa_starts[i]; }
+    }
+    return -1;
+}
+
 fn emit_lower_call_mut_ref(
     db:       const CompilerDb&,
     st:       const AnalysisState&,
@@ -2251,6 +2637,11 @@ fn emit_lower_call_mut_ref(
     node_id:  i32,
     pidx:     i32,
     call_buf: const u8[:],
+    iv_buf:   const u8[:],
+    iv_offs:  const i32[:],
+    iv_lens:  const i32[:],
+    pa_nodes: const i32[:],
+    pa_start: const i32[:],
     depth:    i32,
     out:      u8[>..]&,
     val:      u8[..4096]&,
@@ -2293,6 +2684,11 @@ fn emit_lower_call_mut_ref(
     for i in mr_offs.len {
         let an = mr_nodes[i];
         let tmp = get_str_list(mr_buf[..], mr_offs[..], mr_lens[..], i);
+        let start = place_arg_start(pa_nodes, pa_start, an);
+        if start >= 0 {
+            write_place_arg_back(db, ec, an, iv_buf, iv_offs, iv_lens, start, tmp, depth, out);
+            continue;
+        }
         if db.nodes[an].kind != AstKind.Ident {
             ec_set_err(ec, "non-identifier mutable ref arg in expression");
         }
@@ -2398,8 +2794,21 @@ recursive fn lower_call_expr(
     write_call_target_buf(db, st, ec, node_id, pidx, call_buf);
     var child = if is_abort_builtin_call(db, st, node_id, pidx) { -1 } else { db.nodes[node_id].first };
     var ai: i32 = 0;
+    // The place arguments' operands (emit_place_arg), in fixed buffers: the
+    // arguments after one are lowered by calls back into this function.
+    var pa_iv_buf:  u8[..4096] = [];
+    var pa_iv_offs: i32[..64]  = [];
+    var pa_iv_lens: i32[..64]  = [];
+    var pa_nodes:   i32[..16]  = [];
+    var pa_starts:  i32[..16]  = [];
     for step in db.nodes.len {
         guard child >= 0 && child < db.nodes.len else { break; }
+        if is_place_arg(db, st, node_id, child, ai) {
+            lower_place_arg(db, st, ec, node_id, child, depth, out, call_buf, pa_iv_buf, pa_iv_offs, pa_iv_lens, pa_nodes, pa_starts);
+            ai = inc_i32(ai);
+            child = db.nodes[child].next;
+            continue;
+        }
         var av: u8[..4096] = [];
         lower_expr_buf(db, st, ec, child, depth, out, av);
         let view = call_arg_is_view(db, st, node_id, child, ai);
@@ -2428,7 +2837,7 @@ recursive fn lower_call_expr(
         di = inc_i32(di);
     }
     if pidx >= 0 && pidx < st.plans.len && st.plans[pidx].mut_ref_count > 0 {
-        emit_lower_call_mut_ref(db, st, ec, node_id, pidx, call_buf[..], depth, out, val);
+        emit_lower_call_mut_ref(db, st, ec, node_id, pidx, call_buf[..], pa_iv_buf[..], pa_iv_offs[..], pa_iv_lens[..], pa_nodes[..], pa_starts[..], depth, out, val);
         return;
     }
     let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);

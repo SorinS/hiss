@@ -49,3 +49,5 @@ import HissTests.Gen.OverlappingSlices
 import HissTests.OverlappingSlicesProps
 import HissTests.Gen.PlaceAssignments
 import HissTests.PlaceAssignmentsProps
+import HissTests.Gen.PlaceArguments
+import HissTests.PlaceArgumentsProps

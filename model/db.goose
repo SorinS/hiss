@@ -346,6 +346,7 @@ const ASSIGN_FLAG_PATH:       u8  = 32; // A field of a field or of an element (
 const IDENT_FLAG_IMMUT:       u8  = 1;
 const IDENT_FLAG_BUF:         u8  = 2;
 const IDENT_FLAG_GLOBAL_QUAL: u8  = 4;
+const PLACE_FLAG_IMMUT:       u8  = 1; // extra_flags of a field, element or sub-slice argument no write may reach.
 const LET_FLAG_MULTI:         u8  = 1;
 const LET_FLAG_REUSABLE:      u8  = 2;
 const LET_FLAG_NO_INIT:       u8  = 4;

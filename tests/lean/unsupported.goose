@@ -188,7 +188,7 @@ fn main() {
         "alias_buf_slice_skip_ok",
     );
     check_skip(
-        "struct S { x: i32 = 0, } fn bump(v: i32&) { v += 1; } fn caller(s: S&) { bump(s.x); }",
+        "fn mk() -> i32 { return 1; } fn bump(v: i32&) { v += 1; } fn caller() { bump(mk()); }",
         "-- hiss: skipped caller: unsupported non-identifier mutable ref argument",
         "non-identifier mutable ref argument",
         "non_ident_mut_ref_skip_ok",
