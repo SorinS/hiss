@@ -50,6 +50,15 @@ fn copy_bounded_str_checked<B>(dst: B&, src: const u8[:]) -> bool {
     return ok;
 }
 
+// Appends src to a bounded string as far as it fits; true if it all did.
+fn append_bounded_str_checked<B>(dst: B&, src: const u8[:]) -> bool {
+    for b in src {
+        guard dst.len < dst.cap else { return false; }
+        dst.push(b);
+    }
+    return true;
+}
+
 fn copy_bounded_str<B>(dst: B&, src: const u8[:]) {
     copy_bounded_str_checked(dst, src);
 }
