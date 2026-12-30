@@ -13,6 +13,7 @@ Lean 4 runtime library (`lean/Hiss`).
   -> frontend/hir.goose       (symbols, cast targets, function metadata)
   -> sema/types.goose         (type inference, §6.1 unification, §6.3 widening)
   -> sema/generics.goose      (generic calls' type arguments, inferred: instances, round by round)
+  -> sema/blocks.goose        (block arguments and function values: lifted blocks, captured variables)
   -> sema/aborts.goose        (validation, --fn closure, cycle check, may-abort fixpoint, topo sort, call cycles)
   -> sema/terminates.goose    (counted while loops, decreasing recursion: what terminates)
   -> emit/lean_fmt.goose      (types, operators, literals, keyword mangling, namespaces)
@@ -32,6 +33,7 @@ Lean 4 runtime library (`lean/Hiss`).
 | `sema/aborts.goose` | Feature validator, `--fn` transitive closure, overload/cycle rejection, may-abort fixpoint (`release`/`debug`), topological sort, call cycles for `mutual` blocks |
 | `sema/terminates.goose` | Counted `while` loops and decreasing recursion (§6.4, §7.8): which loops become a `for` over their trips or a `let rec`, and which recursive functions a `def` with `termination_by` |
 | `sema/generics.goose` | The type arguments of a generic call that writes none (§7.1, §7.7): the call's overload set as goose looks it up, each candidate weighed as goose's TryMatch does (a typed argument binds, a constant adapts; exact, generic exact, coercion), the instance to make, or why hiss refuses the call |
+| `sema/blocks.goose` | Calls passing a block or a named function as a function value (§7.6): a block's parameters, the caller's variables it captures, the calls `F(...)` of a function value, or why hiss refuses the call; `hiss.goose` lifts the block into the caller's module and instantiates the template per call |
 | `emit/lean_fmt.goose` | Lean formatting helpers (types, operators, debug helpers, literals, `«keyword»` mangling, namespace derivation) |
 | `emit/lean_ctrl.goose` | Inline expression emitter (wrapping `coerce_ty` in `Hiss.cast`) and monadic lowering for aborting `&&`/`||`/`if` |
 | `emit/lean.goose` | Lean module emitter (`inductive`, `structure`, top-level `def` consts, `for`, `match`, mut-ref rebind, skip diagnostics) |

@@ -189,7 +189,7 @@ fn single_file_cases() {
         "default_only_skip_ok",
     );
     check_skip(
-        "fn apply<F>(x: i64) -> i64 { return F(x); }\nfn twice_fn(x: i64) -> i64 { return 2 * x; }\nfn ap() -> i64 { return apply(3, twice_fn); }\n",
+        "fn apply<F>(x: i64) -> i64 { return F(x); }\nfn twice_fn(x: i64) -> i64 { return 2 * x; }\nfn ap() -> i64 { return apply(twice_fn, 3); }\n",
         "ap",
         "generic call with a function value or a block argument: apply",
         "function_value_skip_ok",

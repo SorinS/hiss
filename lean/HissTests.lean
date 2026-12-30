@@ -71,3 +71,5 @@ import HissTests.Gen.LimitedCapacity
 import HissTests.LimitedCapacityProps
 import HissTests.Gen.CallConstants
 import HissTests.CallConstantsProps
+import HissTests.Gen.BlockArguments
+import HissTests.BlockArgumentsProps
