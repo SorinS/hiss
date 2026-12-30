@@ -53,3 +53,5 @@ import HissTests.Gen.TerminatingLoops
 import HissTests.TerminatingLoopsProps
 import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
+import HissTests.Gen.BlockArguments
+import HissTests.BlockArgumentsProps
