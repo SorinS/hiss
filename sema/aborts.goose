@@ -641,6 +641,13 @@ fn check_fn_header(db: const CompilerDb&, plan: FnPlan&) -> bool {
         mark_skip(plan, "generic fn", sp);
         return false;
     }
+    // `requires cond` is an assert that runs first in the body (goose_spec.md
+    // §7.17), and an `ensures` follows it; written without, the function
+    // would not abort where Goose does.
+    if (mflags & FN_MOD_CLAUSE) != 0 {
+        mark_skip(plan, "requires or ensures clause", sp);
+        return false;
+    }
     if (flags & FN_FLAG_RECURSIVE) != 0 || (mflags & FN_MOD_RECURSIVE) != 0 {
         plan.is_recursive = true;
     }

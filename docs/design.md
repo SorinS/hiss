@@ -151,6 +151,10 @@ modules surfaced two real integer-wrap edge cases:
 `hiss` operates at function granularity:
 
 - Every emitted `def` is complete and well-typed.
+- A function with a `requires` clause is skipped: the clause is an assert
+  that runs first in the body (§7.17), which hiss does not write. With
+  results it is read as part of their type ("return type"), without them
+  as "requires or ensures clause".
 - Unsupported functions, and callers of skipped functions, are omitted from the
   generated module body and recorded as header comments:
   `-- hiss: skipped <name>: unsupported <reason> (<file>:<line>:<col>)`.
