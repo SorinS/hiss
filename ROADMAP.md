@@ -80,6 +80,9 @@
 - [x] Place assignments: compound element assignments (`a[i] ^= t`,
   `s.h[i]++`) and fields of fields and of elements (`s.a.b = v`,
   `xs[i].f += v`), each index evaluated once and checked in Goose's order.
+- [x] Places given to mutable parameters: fields, elements and sub-slices
+  (`f(s.x)`, `f(a[i])`, `f(buf[lo..hi])`), written back after the call, a
+  range with `Hiss.putRange`.
 - [ ] General variable/bounded array capacity types (`T[k]`, `T[]`, `T[>..<]`)
   enforced in Lean types, and sub-slice alias write-backs (`stdlib/base64.goose`).
 - [ ] Bounds-check facts from `goose --export-facts` emitted as Lean proof

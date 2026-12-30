@@ -1651,7 +1651,7 @@ recursive fn reach_of_callee_stores(db: const CompilerDb&, ctx: const ReachCtx&,
         var a = db.nodes[node_id].first;
         for step in db.nodes.len {
             guard a >= 0 && a < db.nodes.len else { break; }
-            let r = place_root(db, a);
+            let r = mut_arg_root(db, a);
             let own = r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == name;
             if !own { collect_arg_reach(db, ctx, a, depth, seen, how, out); }
             a = db.nodes[a].next;
@@ -1673,7 +1673,7 @@ fn call_stores_into(db: const CompilerDb&, st: const AnalysisState&, pidx: i32, 
     var a = db.nodes[call].first;
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
-        let r = place_root(db, a);
+        let r = mut_arg_root(db, a);
         if r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == name && param_may_take_slice(db, p) {
             var seen: i32[..8] = [];
             if callee_stores_slice(db, st, pidx, trim_ascii_ws(text_of(db, db.nodes[p].span)), seen) { return true; }
@@ -1711,7 +1711,7 @@ recursive fn callee_stores_slice(db: const CompilerDb&, st: const AnalysisState&
             var a = db.nodes[cur].first;
             for s2 in db.nodes.len {
                 guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl && !found else { break; }
-                let r = place_root(db, a);
+                let r = mut_arg_root(db, a);
                 let passes = r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == pname && param_may_take_slice(db, p);
                 if passes && callee_stores_slice(db, st, callee, trim_ascii_ws(text_of(db, db.nodes[p].span)), seen) { found = true; }
                 p = db.nodes[p].next;
@@ -2208,6 +2208,69 @@ fn fn_has_distinct_param(db: const CompilerDb&, fn_node: i32) -> bool {
     return false;
 }
 
+// A field, an element or a sub-slice of a variable given to a mutable
+// parameter (`f(s.x)`, `f(a[i])`, `f(buf[lo..hi])`): written back into the
+// place after the call (emit/lean.goose, emit_place_arg). Why hiss does
+// not write one, or "": a place rooted at no variable (a call's result),
+// one no write may reach (PLACE_FLAG_IMMUT), a struct hiss leaves out on
+// the way, a sub-slice given to a parameter that is no slice; and any place
+// given to an extern with effects, which C may write past (only a whole
+// variable reaches one, as for a reference parameter or `for &x` binder).
+fn place_arg_problem(db: const CompilerDb&, st: const AnalysisState&, callee_idx: i32, arg: i32, ptd: TypeDesc) -> const u8[:] {
+    let k = db.nodes[arg].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr || k == AstKind.SliceExpr else { return "non-identifier mutable ref argument"; }
+    let fn_n = st.plans[callee_idx].fn_node;
+    if is_extern_fn(db, fn_n) && !is_pure_extern_fn(db, fn_n) { return "element, field or slice passed to extern fn "; }
+    let place = if k == AstKind.SliceExpr { db.nodes[arg].first } else { arg };
+    guard place_root(db, place) >= 0 else { return "non-identifier mutable ref argument"; }
+    if k == AstKind.SliceExpr && (!dest_is_slice(ptd) || (db.nodes[arg].flags & SLICE_FLAG_COLON) != 0) {
+        return "non-identifier mutable ref argument";
+    }
+    guard (db.nodes[arg].extra_flags & PLACE_FLAG_IMMUT) == 0 else { return "immutable mutable ref argument"; }
+    guard place_structs_supported(db, place) else { return "non-identifier mutable ref argument"; }
+    guard !place_arg_lowers(db, st, arg) else { return "mutable ref argument with an index that needs statements"; }
+    return "";
+}
+
+// Whether an index or a bound of a place argument may need statements
+// before the call (expr_lowers), which hiss writes inline
+// (emit/lean_ctrl.goose, emit_place_arg).
+recursive fn place_arg_lowers(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr || k == AstKind.SliceExpr else { return false; }
+    let base = db.nodes[node_id].first;
+    var c = if base >= 0 && k != AstKind.FieldExpr { db.nodes[base].next } else { -1 };
+    for step in db.nodes.len {
+        guard c >= 0 && c < db.nodes.len else { break; }
+        if expr_lowers(db, st, c) { return true; }
+        c = db.nodes[c].next;
+    }
+    return place_arg_lowers(db, st, base);
+}
+
+// Whether an expression may need statements of its own where it is
+// evaluated (emit/lean.goose, needs_sc_lower, conservatively): a call that
+// writes a variable, `pop`, `&&` or `||`, an `if` or `match` expression, a
+// block, a slice.
+recursive fn expr_lowers(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    let op = db.nodes[node_id].op_tok;
+    if k == AstKind.BinaryExpr && (op == TOK_ANDAND || op == TOK_OROR) { return true; }
+    if k == AstKind.IfExpr || k == AstKind.MatchStmt || k == AstKind.BlockExpr || k == AstKind.Block || k == AstKind.SliceExpr { return true; }
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        if mut_ref_call_params(db, st, node_id) >= 0 || trim_ascii_ws(text_of(db, db.nodes[node_id].span)) == "pop" { return true; }
+    }
+    var child = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if expr_lowers(db, st, child) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
 fn check_call_mut_ref_aliasing(
     db:         const CompilerDb&,
     st:         const AnalysisState&,
@@ -2223,10 +2286,12 @@ fn check_call_mut_ref_aliasing(
         let ptd = parse_type_desc(db, text_of(db, db.nodes[pnode].aux_span), db.nodes[pnode].aux_span.file_id);
         if is_mut_ref_param(ptd) {
             if db.nodes[anode].kind != AstKind.Ident {
-                mark_skip(plan, "non-identifier mutable ref argument", db.nodes[anode].span);
-                return false;
-            }
-            if (db.nodes[anode].flags & IDENT_FLAG_IMMUT) != 0 {
+                let why = place_arg_problem(db, st, callee_idx, anode, ptd);
+                if why.len > 0 {
+                    mark_skip_callee(plan, why, if slice_ends_with(why, " ") { trim_ascii_ws(text_of(db, db.nodes[node_id].span)) } else { "" }, db.nodes[anode].span);
+                    return false;
+                }
+            } else if (db.nodes[anode].flags & IDENT_FLAG_IMMUT) != 0 {
                 mark_skip(plan, "immutable mutable ref argument", db.nodes[anode].span);
                 return false;
             }
@@ -3304,6 +3369,14 @@ recursive fn place_root(db: const CompilerDb&, node_id: i32) -> i32 {
     return -1;
 }
 
+// The variable an argument given to a mutable parameter writes: the root
+// of its place (place_root), or of the array a sub-slice is taken of
+// (`buf` of `buf[lo..hi]`); -1 for another expression.
+fn mut_arg_root(db: const CompilerDb&, arg: i32) -> i32 {
+    guard arg >= 0 && arg < db.nodes.len else { return -1; }
+    return place_root(db, if db.nodes[arg].kind == AstKind.SliceExpr { db.nodes[arg].first } else { arg });
+}
+
 // Whether a place (`s.a[i].b`) takes an element on the way.
 recursive fn place_has_index(db: const CompilerDb&, node_id: i32) -> bool {
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
@@ -3390,7 +3463,7 @@ fn call_writes_through_mut_ref(db: const CompilerDb&, st: const AnalysisState&, 
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
         if is_mut_ref_param_node(db, p) {
-            let r = place_root(db, a);
+            let r = mut_arg_root(db, a);
             if r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == name { return true; }
         }
         p = db.nodes[p].next;
@@ -3404,7 +3477,8 @@ fn push_mut_ref_arg_roots(db: const CompilerDb&, st: const AnalysisState&, node_
     var a = db.nodes[node_id].first;
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
-        if is_mut_ref_param_node(db, p) { push_place_root(db, a, out); }
+        let r = mut_arg_root(db, a);
+        if is_mut_ref_param_node(db, p) && r >= 0 { push_unique_name64(out, trim_ascii_ws(text_of(db, db.nodes[r].span))); }
         p = db.nodes[p].next;
         a = db.nodes[a].next;
     }
@@ -4226,7 +4300,8 @@ fn call_arg_writes_place(db: const CompilerDb&, st: const AnalysisState&, node_i
             let sp = db.nodes[p].aux_span;
             let is_slice = dest_is_slice(parse_type_desc(db, text_of(db, sp), sp.file_id));
             var r: u8[>..] = [];
-            if append_place_text(db, a, r) && write_reaches_place(r[..], path, mode) && !(is_resize_mode(mode) && is_slice) {
+            let at = if db.nodes[a].kind == AstKind.SliceExpr { db.nodes[a].first } else { a };
+            if append_place_text(db, at, r) && write_reaches_place(r[..], path, mode) && !(is_resize_mode(mode) && is_slice) {
                 return true;
             }
         }
@@ -5112,7 +5187,7 @@ fn node_writes_through(db: const CompilerDb&, st: const AnalysisState&, node_id:
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
         if is_mut_ref_param_node(db, p) {
-            let r = place_root(db, a);
+            let r = mut_arg_root(db, a);
             let sp = db.nodes[p].aux_span;
             let is_slice = dest_is_slice(parse_type_desc(db, text_of(db, sp), sp.file_id));
             if r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == h && !is_slice && callee_writes_through_param(db, st, node_id, p, seen) {
@@ -5258,6 +5333,15 @@ recursive fn place_field_slice(db: const CompilerDb&, node_id: i32) -> i32 {
     return place_field_slice(db, base);
 }
 
+// The slice held in a field that an argument given to a mutable parameter
+// writes through, or -1: the argument itself (`p.s`), or a slice the place
+// or the sub-slice takes on the way (`p.s[i]`, `p.s[lo..hi]`).
+fn arg_field_slice(db: const CompilerDb&, a: i32) -> i32 {
+    guard a >= 0 && a < db.nodes.len else { return -1; }
+    let at = if db.nodes[a].kind == AstKind.SliceExpr { db.nodes[a].first } else { a };
+    return if is_field_slice(db, at) { at } else { place_field_slice(db, at) };
+}
+
 // Whether an expression is a slice held in a field (`p.s`).
 fn is_field_slice(db: const CompilerDb&, node_id: i32) -> bool {
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
@@ -5301,7 +5385,8 @@ fn field_slice_written(db: const CompilerDb&, st: const AnalysisState&, node_id:
     var a = c0;
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
-        if is_mut_ref_param_node(db, p) && is_field_slice(db, a) && callee_may_write_param(db, st, node_id, p) { return a; }
+        let f = arg_field_slice(db, a);
+        if is_mut_ref_param_node(db, p) && f >= 0 && callee_may_write_param(db, st, node_id, p) { return f; }
         p = db.nodes[p].next;
         a = db.nodes[a].next;
     }

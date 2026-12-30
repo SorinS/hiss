@@ -985,6 +985,15 @@ fn infer_call_args(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, fn_node: i32) {
                 db.nodes[arg_n].flags = db.nodes[arg_n].flags | IDENT_FLAG_IMMUT;
             }
         }
+        // A field, an element or a sub-slice no write may reach, should a
+        // mutable parameter take it (sema/aborts.goose, place_arg_problem).
+        let ak = db.nodes[arg_n].kind;
+        if ak == AstKind.FieldExpr || ak == AstKind.IndexExpr || ak == AstKind.SliceExpr {
+            let place = if ak == AstKind.SliceExpr { db.nodes[arg_n].first } else { arg_n };
+            if !place_is_writable(db, ctx, place) {
+                db.nodes[arg_n].extra_flags = db.nodes[arg_n].extra_flags | PLACE_FLAG_IMMUT;
+            }
+        }
         arg_n = db.nodes[arg_n].next;
     }
 }

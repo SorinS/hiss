@@ -102,7 +102,8 @@ helpers for `--mode debug`:
   the checks of its callers make true; a write through a holder reaches no
   `const` slice it holds; and a slice a translated function returns views
   no growable buffer it writes (slice_ret_avoids_mut_bufs). A whole slice
-  `a[..]` given to a mutable slice parameter is `a`.
+  `a[..]` given to a mutable slice parameter is `a`; a field, an element or
+  a sub-slice is written back into its place after the call.
   `distinct` before a parameter's type (goose v2026.7; v2026.6 refuses it)
   promises that no other argument reaches that parameter's storage, which
   goose checks at every call: by variable (two fields or two ranges of one
@@ -228,6 +229,19 @@ growable or limited array on the way that the right-hand side writes skips the
 function, as it does for an element assignment, and so does a place reached
 through a reference or slice binding, a parameter taken by value, or a slice
 held in a local's field.
+
+A place given to a mutable parameter, a field, an element or a sub-slice of a
+variable (`f(s.x)`, `f(a[i])`, `f(buf[lo..hi])`), is written back into the
+place after the call (§2, §7.2). Goose resolves the place where the argument
+is evaluated, so hiss evaluates its indexes and bounds there, once, holding
+one that reads through `←` or reads what the call writes (a later argument, a
+variable the call writes back), and checks them there where a later argument
+may abort otherwise than out of bounds; the value is read at the call, as the
+callee sees it. A sub-slice goes back with `Hiss.putRange`, which keeps the
+array's length. Two places of one variable, unless two different fields,
+skip the function as arguments that may overlap. A place given to an extern
+with effects (C may write past it), an index or bound that needs statements
+of its own, and a call's result stay skipped.
 
 A `for` over an array iterates it in place (§6.5): each element is read at
 its iteration, and a resizable or limited array's length before each
