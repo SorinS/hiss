@@ -12,6 +12,7 @@ Lean 4 runtime library (`lean/Hiss`).
   -> frontend/imports.goose   (optional --follow-imports graph loading)
   -> frontend/hir.goose       (symbols, cast targets, function metadata)
   -> sema/types.goose         (type inference, §6.1 unification, §6.3 widening)
+  -> sema/generics.goose      (generic calls' type arguments, inferred: instances, round by round)
   -> sema/aborts.goose        (validation, --fn closure, cycle check, may-abort fixpoint, topo sort)
   -> emit/lean_fmt.goose      (types, operators, literals, keyword mangling, namespaces)
   -> emit/lean_ctrl.goose     (inline expression emission + monadic short-circuit lowering)
@@ -28,6 +29,7 @@ Lean 4 runtime library (`lean/Hiss`).
 | `frontend/` | Lexer, flat index-tree parser (`for`, `match`, struct defaults, `..`), import graph walker, and HIR symbol resolution |
 | `sema/types.goose` | Lexical type inference, operand unification (§6.1), and implicit integer widening annotations (`coerce_ty`, §6.3) |
 | `sema/aborts.goose` | Feature validator, `--fn` transitive closure, overload/cycle rejection, may-abort fixpoint (`release`/`debug`), topological sort |
+| `sema/generics.goose` | The type arguments of a generic call that writes none (§7.1, §7.7): the call's overload set as goose looks it up, each candidate weighed as goose's TryMatch does (a typed argument binds, a constant adapts; exact, generic exact, coercion), the instance to make, or why hiss refuses the call |
 | `emit/lean_fmt.goose` | Lean formatting helpers (types, operators, debug helpers, literals, `«keyword»` mangling, namespace derivation) |
 | `emit/lean_ctrl.goose` | Inline expression emitter (wrapping `coerce_ty` in `Hiss.cast`) and monadic lowering for aborting `&&`/`||`/`if` |
 | `emit/lean.goose` | Lean module emitter (`inductive`, `structure`, top-level `def` consts, `for`, `match`, mut-ref rebind, skip diagnostics) |
