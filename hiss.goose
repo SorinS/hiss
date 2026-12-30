@@ -15,6 +15,7 @@ import frontend.imports;
 import frontend.hir;
 import sema.types;
 import sema.aborts;
+import sema.terminates;
 import sema.generics;
 import emit.lean_fmt;
 import emit.lean_ctrl;
