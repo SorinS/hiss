@@ -5479,8 +5479,8 @@ fn check_node_constraints(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     if !check_operand_views(db, st, plan, node_id) { return false; }
     if k == AstKind.IfExpr && !check_if_expr_return(plan, db, node_id) { return false; }
     if k == AstKind.ReturnStmt && (db.nodes[node_id].flags & RET_FLAG_FROM) != 0 {
-        plan.uses_long_return = true;
-        return true;
+        mark_skip(plan, "return ... from target", sp);
+        return false;
     }
     if k == AstKind.ReturnStmt && return_needs_fit(db, node_id) { plan.may_abort = true; }
     if node_id == plan.body_node && plan.ret_count == 1 && tail_needs_fit(db, plan.fn_node, node_id) { plan.may_abort = true; }

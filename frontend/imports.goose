@@ -274,6 +274,8 @@ fn try_pkg_candidates(base_dir: const u8[:], pkg: const u8[:], out: u8[>..]&) ->
     return file_exists(out[..]);
 }
 
+// A package's entry, `<base>/<pkg>.goose`, its root `base` (goose's
+// PackageRoot): goose looks in no `<base>/<pkg>/`.
 fn try_pkg_candidates_with_root(
     base_dir: const u8[:],
     pkg:      const u8[:],
@@ -284,19 +286,9 @@ fn try_pkg_candidates_with_root(
     rel1.append(pkg);
     rel1.append(".goose");
     join_path_2(base_dir, rel1[..], file_out);
-    if file_exists(file_out[..]) {
-        norm_dir_clean(base_dir, pkg_out);
-        return true;
-    }
-
-    var sub_dir: u8[>..] = [];
-    join_path_2(base_dir, pkg, sub_dir);
-    join_path_2(sub_dir[..], rel1[..], file_out);
-    if file_exists(file_out[..]) {
-        norm_dir_clean(sub_dir[..], pkg_out);
-        return true;
-    }
-    return false;
+    guard file_exists(file_out[..]) else { return false; }
+    norm_dir_clean(base_dir, pkg_out);
+    return true;
 }
 
 fn dotted_to_slash(dotted: const u8[:], slash_out: u8[>..]&, last_out: u8[>..]&) {
@@ -318,25 +310,13 @@ fn dotted_to_slash(dotted: const u8[:], slash_out: u8[>..]&, last_out: u8[>..]&)
     }
 }
 
-fn try_dotted_in_base(base_dir: const u8[:], slash_rel: const u8[:], last_seg: const u8[:], out: u8[>..]&) -> bool {
+// The module `a.b` under `base_dir`: `<base>/a/b.goose`, the one file goose
+// looks for (goose_spec.md §11.1), and no `a/b/b.goose` or `a/b/mod.goose`.
+fn try_dotted_in_base(base_dir: const u8[:], slash_rel: const u8[:], out: u8[>..]&) -> bool {
     var c1: u8[>..] = [];
     c1.append(slash_rel);
     c1.append(".goose");
     join_path_2(base_dir, c1[..], out);
-    if file_exists(out[..]) { return true; }
-
-    var c2: u8[>..] = [];
-    c2.append(slash_rel);
-    c2.push('/');
-    c2.append(last_seg);
-    c2.append(".goose");
-    join_path_2(base_dir, c2[..], out);
-    if file_exists(out[..]) { return true; }
-
-    var c3: u8[>..] = [];
-    c3.append(slash_rel);
-    c3.append("/mod.goose");
-    join_path_2(base_dir, c3[..], out);
     return file_exists(out[..]);
 }
 
@@ -426,8 +406,10 @@ fn is_safe_cache_key(key: const u8[:]) -> bool {
     return slice_find(wrapped[..], "/./") < 0 && slice_find(wrapped[..], "/../") < 0;
 }
 
-fn compute_git_cache_key(url: const u8[:], ref_str: const u8[:], out: u8[>..]&) {
-    out.clear();
+// The repository's part of a git source's directory in goose's cache
+// (packages.h GitCacheKey): host/owner/repo for the usual URL, else the
+// repository's name and a hash of the URL.
+fn append_git_repo_key(url: const u8[:], out: u8[>..]&) {
     var k = url;
     let scheme = slice_find(k, "://");
     if scheme >= 0 && add_i64(scheme, 3) <= k.len {
@@ -455,6 +437,13 @@ fn compute_git_cache_key(url: const u8[:], ref_str: const u8[:], out: u8[>..]&) 
         out.push('-');
         append_hex8_fnv1a(url, out);
     }
+}
+
+// A git source's directory in the cache goose v2026.6 writes: a commit by
+// its first twelve digits, any other ref with its separators made `_`.
+fn compute_git_cache_key(url: const u8[:], ref_str: const u8[:], out: u8[>..]&) {
+    out.clear();
+    append_git_repo_key(url, out);
     out.push('/');
     let eff_ref = if is_commit_hash(ref_str) && ref_str.len > 12 { ref_str[..12] } else { ref_str };
     for b in eff_ref {
@@ -462,10 +451,53 @@ fn compute_git_cache_key(url: const u8[:], ref_str: const u8[:], out: u8[>..]&) 
     }
 }
 
+// The same in the cache of goose after v2026.6 (goose 55c1b442): a ref that
+// is no commit keeps its lower-case letters, digits and `-`, and a `.`
+// unless it is the last byte or the rest is `.tmp` or `.lock`; any other
+// byte is `~` and its two hex digits (`V1` is `~561`, `release/v1`
+// `release~2fv1`).
+fn compute_git_cache_key_escaped(url: const u8[:], ref_str: const u8[:], out: u8[>..]&) {
+    out.clear();
+    append_git_repo_key(url, out);
+    out.push('/');
+    if is_commit_hash(ref_str) {
+        out.append(if ref_str.len > 12 { ref_str[..12] } else { ref_str });
+        return;
+    }
+    let hex: const u8[:] = "0123456789abcdef";
+    for i in ref_str.len {
+        let c = ref_str[i];
+        let tail = ref_str[i..];
+        let dot = c == '.' && inc_i64(i) < ref_str.len && tail != ".tmp" && tail != ".lock";
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || dot {
+            out.push(c);
+        } else {
+            out.push('~');
+            out.push(hex[c >> 4]);
+            out.push(hex[c & 15]);
+        }
+    }
+}
+
+fn try_cache_dir_pkg(
+    dir:      const u8[:],
+    key:      const u8[:],
+    imp_text: const u8[:],
+    pkg_out:  u8[>..]&,
+    file_out: u8[>..]&,
+) -> bool {
+    var pkg_dir: u8[>..] = [];
+    join_path_2(dir, key, pkg_dir);
+    return try_pkg_candidates_with_root(pkg_dir[..], imp_text, pkg_out, file_out);
+}
+
+// A git source's checkout under one cache base: in the directory goose
+// after v2026.6 writes, else in the one goose v2026.6 wrote.
 fn try_cache_base_pkg(
     base:      const u8[:],
     sub_pkg:   bool,
     cache_key: const u8[:],
+    old_key:   const u8[:],
     imp_text:  const u8[:],
     pkg_out:   u8[>..]&,
     file_out:  u8[>..]&,
@@ -477,42 +509,42 @@ fn try_cache_base_pkg(
     } else {
         norm_dir_clean(base, dir1);
     }
-    var dir2: u8[>..] = [];
-    join_path_2(dir1[..], cache_key, dir2);
-    return try_pkg_candidates_with_root(dir2[..], imp_text, pkg_out, file_out);
+    if try_cache_dir_pkg(dir1[..], cache_key, imp_text, pkg_out, file_out) { return true; }
+    return old_key != cache_key && try_cache_dir_pkg(dir1[..], old_key, imp_text, pkg_out, file_out);
 }
 
 fn locate_git_cached_pkg(
     cache_dir: const u8[:],
     cache_key: const u8[:],
+    old_key:   const u8[:],
     imp_text:  const u8[:],
     pkg_out:   u8[>..]&,
     file_out:  u8[>..]&,
 ) -> bool {
     if cache_dir.len > 0 {
-        if try_cache_base_pkg(cache_dir, false, cache_key, imp_text, pkg_out, file_out) { return true; }
-        if try_cache_base_pkg(cache_dir, true, cache_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(cache_dir, false, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(cache_dir, true, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
     }
     var env_val: u8[>..] = [];
     if env("GOOSE_CACHE", env_val) && env_val.len > 0 {
-        if try_cache_base_pkg(env_val[..], false, cache_key, imp_text, pkg_out, file_out) { return true; }
-        if try_cache_base_pkg(env_val[..], true, cache_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(env_val[..], false, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(env_val[..], true, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
     }
     env_val.clear();
     if env("GOOSE_HOME", env_val) && env_val.len > 0 {
-        if try_cache_base_pkg(env_val[..], true, cache_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(env_val[..], true, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
     }
     env_val.clear();
     if env("USERPROFILE", env_val) && env_val.len > 0 {
         var gh: u8[>..] = [];
         join_path_2(env_val[..], ".goose", gh);
-        if try_cache_base_pkg(gh[..], true, cache_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(gh[..], true, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
     }
     env_val.clear();
     if env("HOME", env_val) && env_val.len > 0 {
         var gh: u8[>..] = [];
         join_path_2(env_val[..], ".goose", gh);
-        if try_cache_base_pkg(gh[..], true, cache_key, imp_text, pkg_out, file_out) { return true; }
+        if try_cache_base_pkg(gh[..], true, cache_key, old_key, imp_text, pkg_out, file_out) { return true; }
     }
     return false;
 }
@@ -603,20 +635,48 @@ fn resolve_sourced_import(
         } else {
             join_path_2(cur_dir, from_text, base);
         }
-        if try_pkg_candidates_with_root(base[..], imp_text, pkg_out, file_out) { return true; }
-        return try_pkg_candidates_with_root(env.root_dir, imp_text, pkg_out, file_out);
+        return try_pkg_candidates_with_root(base[..], imp_text, pkg_out, file_out);
     }
     var url:     u8[>..] = [];
     var ref_str: u8[>..] = [];
     if parse_git_source(from_text, url, ref_str) {
         var cache_key: u8[>..] = [];
-        compute_git_cache_key(url[..], ref_str[..], cache_key);
-        return locate_git_cached_pkg(env.cache_dir, cache_key[..], imp_text, pkg_out, file_out);
+        var old_key:   u8[>..] = [];
+        compute_git_cache_key_escaped(url[..], ref_str[..], cache_key);
+        compute_git_cache_key(url[..], ref_str[..], old_key);
+        return locate_git_cached_pkg(env.cache_dir, cache_key[..], old_key[..], imp_text, pkg_out, file_out);
     }
-    if try_pkg_candidates_with_root(from_text, imp_text, pkg_out, file_out) { return true; }
-    return try_pkg_candidates_with_root(env.root_dir, imp_text, pkg_out, file_out);
+    // Neither a path nor a git source: goose rejects it.
+    return false;
 }
 
+// `import a.b;` in a package that declares `a`, which is not the
+// importing file's own: the declared package's `b.goose` (`a.goose` for
+// `import a;`), as goose resolves it.
+fn try_declared_pkg_module(
+    ienv:     const ImportEnv&,
+    eff_pkg:  const u8[:],
+    imp_text: const u8[:],
+    pkg_out:  u8[>..]&,
+    file_out: u8[>..]&,
+) -> bool {
+    let first_seg, rest_dot, has_dot = split_at_str(imp_text, ".");
+    var dep_root: u8[>..] = [];
+    guard find_declared_pkg_root(ienv.pkgs, first_seg, dep_root) && dep_root[..] != eff_pkg else { return false; }
+    guard has_dot else { return try_pkg_candidates_with_root(dep_root[..], first_seg, pkg_out, file_out); }
+    var sub_slash: u8[>..] = [];
+    var sub_last:  u8[>..] = [];
+    dotted_to_slash(rest_dot, sub_slash, sub_last);
+    guard try_dotted_in_base(dep_root[..], sub_slash[..], file_out) else { return false; }
+    norm_dir_clean(dep_root[..], pkg_out);
+    return true;
+}
+
+// An import without a source, as goose resolves it (ParseProgram): one with
+// a leading dot in the importing file's directory; any other in the package
+// its first name declares, else under the importing file's package root,
+// else in the standard library (GOOSE_STDLIB). Goose looks nowhere else:
+// not in the importing file's directory or its parents.
 fn resolve_unsourced_import(
     ienv:          const ImportEnv&,
     cur_dir:       const u8[:],
@@ -626,62 +686,25 @@ fn resolve_unsourced_import(
     file_out:      u8[>..]&,
 ) -> bool {
     let eff_pkg = if file_pkg_root.len > 0 { file_pkg_root } else { ienv.root_dir };
-    if slice_starts_with(imp_text, ".") {
-        var sib_slash: u8[>..] = [];
-        var sib_last:  u8[>..] = [];
-        dotted_to_slash(imp_text[1..], sib_slash, sib_last);
-        if try_dotted_in_base(cur_dir, sib_slash[..], sib_last[..], file_out) {
-            norm_dir_clean(eff_pkg, pkg_out);
-            return true;
-        }
-        return false;
-    }
     var slash_rel: u8[>..] = [];
     var last_seg:  u8[>..] = [];
+    if slice_starts_with(imp_text, ".") {
+        dotted_to_slash(imp_text[1..], slash_rel, last_seg);
+        guard try_dotted_in_base(cur_dir, slash_rel[..], file_out) else { return false; }
+        norm_dir_clean(eff_pkg, pkg_out);
+        return true;
+    }
+    if try_declared_pkg_module(ienv, eff_pkg, imp_text, pkg_out, file_out) { return true; }
     dotted_to_slash(imp_text, slash_rel, last_seg);
-    let is_main_pkg = eff_pkg == ienv.root_dir;
-    if try_dotted_in_base(eff_pkg, slash_rel[..], last_seg[..], file_out) {
+    if try_dotted_in_base(eff_pkg, slash_rel[..], file_out) {
         norm_dir_clean(eff_pkg, pkg_out);
         return true;
-    }
-    if is_main_pkg && try_dotted_in_base(cur_dir, slash_rel[..], last_seg[..], file_out) {
-        norm_dir_clean(eff_pkg, pkg_out);
-        return true;
-    }
-    let first_seg, rest_dot, has_dot = split_at_str(imp_text, ".");
-    var dep_root: u8[>..] = [];
-    if find_declared_pkg_root(ienv.pkgs, first_seg, dep_root) && dep_root[..] != eff_pkg {
-        if !has_dot {
-            if try_pkg_candidates_with_root(dep_root[..], first_seg, pkg_out, file_out) { return true; }
-        } else {
-            var sub_slash: u8[>..] = [];
-            var sub_last:  u8[>..] = [];
-            dotted_to_slash(rest_dot, sub_slash, sub_last);
-            if try_dotted_in_base(dep_root[..], sub_slash[..], sub_last[..], file_out) {
-                norm_dir_clean(dep_root[..], pkg_out);
-                return true;
-            }
-        }
-    }
-    if is_main_pkg {
-        let parent = parent_of_dir(cur_dir);
-        if try_dotted_in_base(parent, slash_rel[..], last_seg[..], file_out) {
-            norm_dir_clean(eff_pkg, pkg_out);
-            return true;
-        }
     }
     var stdlib_dir: u8[>..] = [];
-    if env("GOOSE_STDLIB", stdlib_dir) && stdlib_dir.len > 0 {
-        if try_dotted_in_base(stdlib_dir[..], slash_rel[..], last_seg[..], file_out) {
-            norm_dir_clean(stdlib_dir[..], pkg_out);
-            return true;
-        }
-    }
-    if is_main_pkg && try_dotted_in_base("../..", slash_rel[..], last_seg[..], file_out) {
-        norm_dir_clean(eff_pkg, pkg_out);
-        return true;
-    }
-    return false;
+    guard env("GOOSE_STDLIB", stdlib_dir) && stdlib_dir.len > 0 else { return false; }
+    guard try_dotted_in_base(stdlib_dir[..], slash_rel[..], file_out) else { return false; }
+    norm_dir_clean(stdlib_dir[..], pkg_out);
+    return true;
 }
 
 fn push_umbrella_allow(allow: u8[..64][>..]&, name: const u8[:]) {
