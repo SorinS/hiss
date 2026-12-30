@@ -33,5 +33,7 @@ import HissTests.Gen.LeanNames
 import HissTests.LeanNamesProps
 import HissTests.Gen.EvaluationOrder
 import HissTests.EvaluationOrderProps
+import HissTests.Gen.LimitedArrays
+import HissTests.LimitedArraysProps
 import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
