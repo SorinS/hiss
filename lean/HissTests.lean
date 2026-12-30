@@ -9,6 +9,8 @@ import HissTests.Gen.GooseForms
 import HissTests.GooseFormsProps
 import HissTests.Gen.Writes
 import HissTests.WritesProps
+import HissTests.Gen.ReferenceLets
+import HissTests.ReferenceLetsProps
 import HissTests.Gen.Names
 import HissTests.NamesProps
 import HissTests.Gen.QualifiedMatch

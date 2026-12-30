@@ -4117,7 +4117,7 @@ fn gather_all_deps(
 // One declaration of a file translated, if hiss declares it, after what it
 // names: a struct or enum it translates, a type alias of a type it does, a
 // constant it declares (collect_decl_skips reports the others).
-fn declare_target_decl(db: const CompilerDb&, decl: i32, all_ty: i32[>..]&, all_cst: i32[>..]&) {
+fn declare_target_decl(db: const CompilerDb&, written: const i32[:], decl: i32, all_ty: i32[>..]&, all_cst: i32[>..]&) {
     let k = db.nodes[decl].kind;
     let sym = db.nodes[decl].ref_sym;
     guard sym >= 0 && sym < db.symbols.len else { return; }
@@ -4134,7 +4134,8 @@ fn declare_target_decl(db: const CompilerDb&, decl: i32, all_ty: i32[>..]&, all_
         }
         return;
     }
-    guard (k == AstKind.ConstDecl || k == AstKind.LetDecl) && const_is_declared(db, sym) else { return; }
+    // A `let` global the program writes is no constant (collect_written_lets).
+    guard (k == AstKind.ConstDecl || k == AstKind.LetDecl) && const_is_declared(db, sym) && !i32_in_slice(written, sym) else { return; }
     declare_const_with_deps(db, sym, all_ty, all_cst, 0);
 }
 
@@ -4171,7 +4172,7 @@ recursive fn declare_named_consts(db: const CompilerDb&, node_id: i32, all_ty: i
 // not a function it translates uses it, so that the module mirrors the
 // file and proofs can name its types and constants. Not under --fn, whose
 // module holds what the selected functions use.
-fn declare_target_decls(db: const CompilerDb&, all_ty: i32[>..]&, all_cst: i32[>..]&) {
+fn declare_target_decls(db: const CompilerDb&, written: const i32[:], all_ty: i32[>..]&, all_cst: i32[>..]&) {
     for fi in db.files.len {
         guard db.files[fi].is_target else { continue; }
         let mod_id = db.files[fi].root_node;
@@ -4179,7 +4180,7 @@ fn declare_target_decls(db: const CompilerDb&, all_ty: i32[>..]&, all_cst: i32[>
         var cur = db.nodes[mod_id].first;
         for step in db.nodes.len {
             guard cur >= 0 && cur < db.nodes.len else { break; }
-            declare_target_decl(db, cur, all_ty, all_cst);
+            declare_target_decl(db, written, cur, all_ty, all_cst);
             cur = db.nodes[cur].next;
         }
     }
@@ -4665,7 +4666,7 @@ fn emit_lean_module(
     var all_ty:  i32[>..] = [];
     var all_cst: i32[>..] = [];
     gather_all_deps(db, st, all_ty, all_cst);
-    if !st.fn_filtered { declare_target_decls(db, all_ty, all_cst); }
+    if !st.fn_filtered { declare_target_decls(db, st.written_lets[..], all_ty, all_cst); }
     declare_default_consts(db, all_ty, all_cst);
     var globals: i32[>..] = [];
     module_globals(db, st, globals);

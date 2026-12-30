@@ -243,6 +243,22 @@ Until then, each argument is a value of its own, and a call that may hand a
 callee writing one argument another sharing its storage skips the function
 (Semantic model, "Arguments that may overlap").
 
+Today a reference bound to a variable (`let r = &c`, `let r: const i64& = c`,
+or a variable-size variable bound without a written type; §3.8, §4.1) is
+written as a copy of what it names, and `&x` read as a value as `x`. The copy
+means what Goose means while neither it nor that storage is written, so a
+write through the binding ("write through reference binding r"), or to the
+storage after the binding in its block ("write to the referent of reference
+binding r"), skips the function.
+
+A `let` global is declared as a constant, its initializer's value. A `let`
+forbids only assigning it whole (§4.4, §9.5), so where a function of the files
+read writes one (a field or element assigned, a buffer method, a mutable
+parameter given it, a reference or slice of it written through), that global
+and every global initialized from it are not constants: a function reading
+one is skipped ("let global the program writes: g"), and the module leaves
+the global out, though it declares every other declaration.
+
 ## Short-circuit and conditional lowering
 
 Lean's `do` elaborator hoists `(← e)` actions out of `&&`, `||`, and `if`
