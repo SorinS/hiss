@@ -41,3 +41,5 @@ import HissTests.Gen.FirstResult
 import HissTests.FirstResultProps
 import HissTests.Gen.AbortOrder
 import HissTests.AbortOrderProps
+import HissTests.Gen.Views
+import HissTests.ViewsProps
