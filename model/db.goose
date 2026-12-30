@@ -142,6 +142,9 @@ struct SourceFile {
     is_target:     bool       = false,
     is_umbrella:   bool       = false,
     visit_state:   VisitState = VisitState.Unvisited,
+    // Declarations of std that hiss adds where a program calls them
+    // (add_std_decls), not a file of the program.
+    is_std_decls: bool = false,
 }
 
 struct Token {
@@ -1247,6 +1250,45 @@ fn std_pure_model_ns(bare: const u8[:]) -> const u8[:] {
     if bare == "u16be" || bare == "u32be" || bare == "u64be" { return "binary"; }
     if bare == "u16le" || bare == "u32le" || bare == "u64le" { return "binary"; }
     return "-";
+}
+
+// The declarations of std that hiss adds to a program that calls them and
+// declares no function of their name (add_std_decls): std's own extern fns,
+// declared opaque as any extern is (goose_spec.md §7.10), and functions
+// whose calls are a Hiss model (std_model_lean_name), at the instance hiss
+// models (`out` a growable byte array). The i-th: its std module, its line
+// there (stdlib/*.goose at goose 55c1b442), its namespace, its name and its
+// text.
+let STD_DECL_COUNT: i64 = 7;
+
+fn std_decl(i: i64) -> const u8[:], i32, const u8[:], const u8[:], const u8[:] {
+    if i == 0 { return "os", 107, "", "random_bytes", "extern fn random_bytes(out: u8[:]) -> bool = \"gs_os_random_bytes\";"; }
+    if i == 1 { return "math", 34, "", "mul_add", "extern pure fn mul_add(x: f64, y: f64, z: f64) -> f64 = \"gs_mul_add\";"; }
+    if i == 2 { return "math", 35, "", "mul_add", "extern pure fn mul_add(x: f32, y: f32, z: f32) -> f32 = \"gs_mul_addf\";"; }
+    if i == 3 {
+        return "std", 1161, "", "format_uint", "extern fn format_uint(out: u8[>..]&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ');";
+    }
+    if i == 4 {
+        return "std", 1202, "", "format_int", "extern fn format_int(out: u8[>..]&, v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ');";
+    }
+    if i == 5 { return "base64", 42, "base64", "encode", "extern fn encode(out: u8[>..]&, src: const u8[:]);"; }
+    return "base64", 82, "base64", "decode", "extern fn decode(out: u8[>..]&, src: const u8[:]) -> bool;";
+}
+
+// The Hiss model a call of std's function `bare` (in namespace `ns`) is
+// written as, a declaration add_std_decls adds; "" for one declared opaque.
+fn std_model_lean_name(ns: const u8[:], bare: const u8[:]) -> const u8[:] {
+    if ns.len == 0 && bare == "format_uint" { return "Hiss.format_uint"; }
+    if ns.len == 0 && bare == "format_int" { return "Hiss.format_int"; }
+    if ns == "base64" && bare == "encode" { return "Hiss.base64_encode"; }
+    if ns == "base64" && bare == "decode" { return "Hiss.base64_decode"; }
+    return "";
+}
+
+// Whether a std model aborts: format_int and format_uint on a base outside
+// 2..36.
+fn std_model_aborts(bare: const u8[:]) -> bool {
+    return bare == "format_uint" || bare == "format_int";
 }
 
 // Whether a std module declares `bare` in namespace `ns` too, besides the

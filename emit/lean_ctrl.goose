@@ -1119,6 +1119,11 @@ fn write_bin_inline(
 
 fn write_plan_ident(db: const CompilerDb&, st: const AnalysisState&, pidx: i32, out: u8[>..]&) {
     let p = st.plans[pidx];
+    // A std model's calls are its Hiss model (std_model_lean_name).
+    if p.std_model {
+        out.append(std_model_lean_name(effective_fn_ns(db, p.fn_node, p.file_id), trim_ascii_ws(text_of(db, db.nodes[p.fn_node].span))));
+        return;
+    }
     let ns_col = fn_has_emitted_ns_collision(db, st, p.fn_sym);
     write_mangled_fn_ident(db, p.fn_node, p.fn_sym, p.mangle_arity, p.mangle_types, ns_col, out);
 }

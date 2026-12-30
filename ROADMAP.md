@@ -40,7 +40,9 @@
   members alike.
 - [x] Calls into goose's std, where they reach std's function, as `Hiss`
   models: `rotl`, `rotr`, `byte_swap`, `position`, `find`, `rfind`,
-  `starts_with`, `ends_with`, `compare` and binary's readers.
+  `starts_with`, `ends_with`, `compare` and binary's readers; `format_int`,
+  `format_uint` and base64's `encode` and `decode` through std's declarations,
+  and std's extern fns `random_bytes` and `mul_add`, declared opaque.
 - [ ] Recursion termination/fuel modes (`termination_by` / explicit `fuel`)
   and `coro fn` lowering.
 

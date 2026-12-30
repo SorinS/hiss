@@ -39,3 +39,5 @@ import HissTests.Gen.ArrayResults
 import HissTests.ArrayResultsProps
 import HissTests.Gen.StdCalls
 import HissTests.StdCallsProps
+import HissTests.Gen.StdWrites
+import HissTests.StdWritesProps
