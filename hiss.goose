@@ -568,6 +568,10 @@ fn prepare_and_analyze_db(
     cfg.debug_mode = opts.debug_mode;
     cfg.follow_imports = opts.follow_imports;
     cfg.bounded_loops = opts.bounded_loops;
+    // Where hiss read every module the program imports, a call of a
+    // function it does not declare may be one into std.
+    st.closed_world = program_reads_all_imports(cdb);
+    if st.closed_world { add_std_decls(cdb); }
     build_hir(cdb, cfg);
     var mono_templates: i32[>..] = [];
     var mono_nodes:     i32[>..] = [];
@@ -609,7 +613,8 @@ struct RunResult {
 fn tally_run(db: const CompilerDb&, st: const AnalysisState&, decls: const DeclSkip[:], r: RunResult&) {
     for i in st.plans.len {
         if st.plans[i].builtin_extern { r.builtin_externs = inc_i32(r.builtin_externs); }
-        guard st.plans[i].selected else { continue; }
+        // std's declarations (add_std_decls) are no functions of the program.
+        guard st.plans[i].selected && !st.plans[i].std_decl else { continue; }
         r.fns = inc_i32(r.fns);
         guard !st.plans[i].skipped else { continue; }
         r.fns_translated = inc_i32(r.fns_translated);

@@ -42,6 +42,11 @@ struct FnPlan {
     // An extern fn whose calls hiss writes as a Hiss builtin (Hiss.popcount):
     // not declared, and reported as such (check_extern_header).
     builtin_extern: bool = false,
+    // A declaration of std hiss added (add_std_decls): no function of the
+    // program. A std model's calls are a Hiss model (std_model_lean_name):
+    // neither selected nor declared.
+    std_decl:  bool = false,
+    std_model: bool = false,
     // A skip plan_views found while callees were being collected, made
     // once they are (apply_view_skips).
     view_skip:   bool      = false,
@@ -73,6 +78,10 @@ struct AnalysisState {
     allow_io:       bool = false,
     // hiss lean --fn: only the selected functions and what they use.
     fn_filtered: bool = false,
+    // hiss read every module the program imports, std's aside
+    // (program_reads_all_imports): a call it cannot resolve may be one
+    // into std (std_call_reaches_std).
+    closed_world: bool = false,
 }
 
 fn is_scalar_ty_kind(k: TyKind) -> bool {
@@ -975,6 +984,8 @@ let EXTERN_EFFECTS_REASON = "extern fn with effects (use --io)";
 // in C among them: with --io it is an IO action that may abort, and its
 // callers are IO too (propagate_one_round); without --io it is skipped.
 fn check_extern_header(db: const CompilerDb&, plan: FnPlan&, allow_io: bool) -> bool {
+    // A std model's parameters are read as any function's (prepare_std_models).
+    if plan.std_model { return true; }
     let sp = db.nodes[plan.fn_node].span;
     if is_scalar_builtin_name(trim_ascii_ws(text_of(db, sp))) {
         plan.selected = false;
@@ -1329,6 +1340,171 @@ fn check_scalar_builtin_call(db: const CompilerDb&, node_id: i32) -> bool {
     }
     if argc == 1 { return check_unary_builtin(db, node_id, name, base); }
     if argc == 2 { return check_binary_builtin(db, node_id, name, base); }
+    return false;
+}
+
+// Calls into Goose's standard library (goose_spec.md §12). hiss reads no
+// std module: a call of a function the program does not declare, where it
+// reaches std's, is written as a Hiss model of std's function
+// (lean/Hiss/Prelude.lean), for the argument types std takes.
+
+// Whether the program declares a function `bare` in namespace `ns` ("" the
+// global one), generic, extern or skipped.
+fn program_declares_fn(db: const CompilerDb&, st: const AnalysisState&, ns: const u8[:], bare: const u8[:]) -> bool {
+    for p in st.plans {
+        guard !p.std_decl && trim_ascii_ws(text_of(db, db.nodes[p.fn_node].span)) == bare else { continue; }
+        if effective_fn_ns(db, p.fn_node, p.file_id) == ns { return true; }
+    }
+    return false;
+}
+
+// Whether a function nested in `fn_node` is named `bare`: in its scope a
+// call of `bare` resolves to it (goose_spec.md §7.5, §11.1).
+fn fn_nests_fn_named(db: const CompilerDb&, fn_node: i32, bare: const u8[:]) -> bool {
+    var cur = db.nodes[fn_node].first;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if db.nodes[cur].kind == AstKind.FnDecl && trim_ascii_ws(text_of(db, db.nodes[cur].span)) == bare {
+            return true;
+        }
+        cur = advance_preorder(db, fn_node, cur);
+    }
+    return false;
+}
+
+// Whether a call of `bare`, which std declares in namespace `home`, reaches
+// std's (goose_spec.md §11.1). hiss read every module the program imports
+// (closed_world), so no module it did not read declares the name. The call
+// names std's namespace (`binary::u32be`, `::position`), or, unqualified or
+// as a method (`s.starts_with(p)`), a global function of std. The program
+// declares no function of that name in the namespace called, nor, for an
+// unqualified call, in the caller's (an unqualified name resolves there
+// first, then in the global namespace, and overload sets never merge),
+// where no other std module declares one either; and none is nested in the
+// caller.
+fn std_call_reaches_std(db: const CompilerDb&, st: const AnalysisState&, plan_idx: i32, node_id: i32, home: const u8[:]) -> bool {
+    guard st.closed_world else { return false; }
+    let raw = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+    let fid = db.nodes[node_id].span.file_id;
+    var resolved: u8[>..] = [];
+    let is_call = db.nodes[node_id].kind == AstKind.CallExpr;
+    let name = if is_call && resolve_ns_alias_dyn(db, fid, raw, resolved) { resolved[..] } else { raw };
+    let bare = strip_ns_prefix(name);
+    let at = slice_find(name, "::");
+    let caller = st.plans[plan_idx];
+    if at >= 0 {
+        let qual = trim_ascii_ws(name[..at]);
+        guard qual == home && !program_declares_fn(db, st, qual, bare) else { return false; }
+    } else {
+        guard home.len == 0 && !program_declares_fn(db, st, "", bare) else { return false; }
+        let caller_ns = effective_fn_ns(db, caller.fn_node, caller.file_id);
+        if caller_ns.len > 0 {
+            guard !std_ns_declares(caller_ns, bare) && !program_declares_fn(db, st, caller_ns, bare) else { return false; }
+        }
+    }
+    return !fn_nests_fn_named(db, caller.fn_node, bare);
+}
+
+// The element type of an array or slice argument, Unknown for another.
+fn seq_elem_kind(db: const CompilerDb&, node_id: i32) -> TyKind {
+    guard node_id >= 0 && node_id < db.nodes.len else { return TyKind.Unknown; }
+    let k = db.nodes[node_id].ty_kind;
+    if k == TyKind.ByteSlice || k == TyKind.ByteBuf { return TyKind.U8; }
+    if k == TyKind.Slice { return db.nodes[node_id].elem_ty; }
+    return TyKind.Unknown;
+}
+
+// An element type whose `==` the models compare with Lean's: an integer
+// or a bool (goose_spec.md §4.5).
+fn is_eq_elem_kind(k: TyKind) -> bool {
+    return is_int_ty(k) || k == TyKind.Bool;
+}
+
+// An argument at exactly the type `want`, with no conversion.
+fn arg_has_kind(db: const CompilerDb&, node_id: i32, want: TyKind) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    return db.nodes[node_id].ty_kind == want && db.nodes[node_id].coerce_ty == TyKind.Unknown;
+}
+
+// Whether a call's arguments have types at which std's function `bare` is
+// what the Hiss model computes (stdlib/std.goose, stdlib/binary.goose):
+// `rotl` and `rotr` of a u32 or a u64 by a count of any integer type,
+// `byte_swap` of a u16, u32 or u64, `position`, `find`, `rfind`,
+// `starts_with` and `ends_with` over arrays or slices of integers or bools,
+// `compare` of two byte strings, and binary's readers of a byte string at
+// an integer position. No trailing block: `find(xs) { ... }` is another
+// function.
+fn std_pure_args_fit(db: const CompilerDb&, node_id: i32, bare: const u8[:]) -> bool {
+    let a0 = db.nodes[node_id].first;
+    let a1 = if a0 >= 0 { db.nodes[a0].next } else { -1 };
+    let argc = count_call_args(db, node_id);
+    if bare == "byte_swap" {
+        guard argc == 1 else { return false; }
+        return arg_has_kind(db, a0, TyKind.U16) || arg_has_kind(db, a0, TyKind.U32) || arg_has_kind(db, a0, TyKind.U64);
+    }
+    guard argc == 2 && a1 >= 0 && db.nodes[a1].kind != AstKind.TrailingBlock else { return false; }
+    let t1 = db.nodes[a1].ty_kind;
+    if bare == "rotl" || bare == "rotr" {
+        guard arg_has_kind(db, a0, TyKind.U32) || arg_has_kind(db, a0, TyKind.U64) else { return false; }
+        return is_int_ty(t1) || t1 == TyKind.IntLit;
+    }
+    let e0 = seq_elem_kind(db, a0);
+    if std_pure_model_ns(bare) == "binary" { return e0 == TyKind.U8 && is_int_ty(t1); }
+    if bare == "compare" { return e0 == TyKind.U8 && seq_elem_kind(db, a1) == TyKind.U8; }
+    guard is_eq_elem_kind(e0) else { return false; }
+    if bare == "position" { return arg_has_kind(db, a1, e0); }
+    return seq_elem_kind(db, a1) == e0;
+}
+
+// A call into std that hiss writes as a Hiss model: the name has one
+// (std_pure_model_ns), the arguments fit it, and the call reaches std's.
+// binary's readers abort on a position out of bounds.
+fn check_std_pure_call(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) -> bool {
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.CallExpr || k == AstKind.UfcsCallExpr else { return false; }
+    let bare = strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+    let home = std_pure_model_ns(bare);
+    guard home != "-" && std_pure_args_fit(db, node_id, bare) else { return false; }
+    guard std_call_reaches_std(db, st, plan_idx, node_id, home) else { return false; }
+    if home.len > 0 { st.plans[plan_idx].may_abort = true; }
+    return true;
+}
+
+// The std models' plans (add_std_decls, std_model): their parameters read,
+// for the mutable ones a call writes back, and whether they abort; never
+// selected, so never declared.
+fn prepare_std_models(db: const CompilerDb&, st: AnalysisState&) {
+    for i in st.plans.len {
+        guard st.plans[i].std_model else { continue; }
+        st.plans[i].selected = false;
+        check_fn_header(db, st.plans[i], st.allow_io);
+        st.plans[i].may_abort = std_model_aborts(trim_ascii_ws(text_of(db, db.nodes[st.plans[i].fn_node].span)));
+    }
+}
+
+// A call of a declaration of std hiss added (add_std_decls): it reaches
+// std's (std_call_reaches_std), or it is skipped as a call into std was
+// before. Whether the call is checked on as any call: std's own extern fns
+// are, declared opaque. A std model's call is done here: its growable
+// byte array `out` a variable, which it writes back, not a limited array,
+// whose capacity the model does not check; its abort the caller's.
+fn check_std_decl_call(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32, callee_idx: i32) -> bool {
+    let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+    let sp = db.nodes[node_id].span;
+    let callee = st.plans[callee_idx];
+    let ns = effective_fn_ns(db, callee.fn_node, callee.file_id);
+    if !std_call_reaches_std(db, st, plan_idx, node_id, ns) || (callee.std_model && callee.skipped) {
+        mark_skip_callee(st.plans[plan_idx], "call to unknown or stdlib fn ", name, sp);
+        return false;
+    }
+    guard callee.std_model else { return true; }
+    if !check_call_mut_ref_aliasing(db, st, st.plans[plan_idx], node_id, callee_idx) { return false; }
+    let out = db.nodes[node_id].first;
+    if db.nodes[out].ty_kind != TyKind.ByteBuf || recv_is_bounded_buf(db, st.plans[plan_idx].fn_node, out) {
+        mark_skip_callee(st.plans[plan_idx], "call into std writing what is no growable byte array: ", name, sp);
+        return false;
+    }
+    if callee.may_abort { st.plans[plan_idx].may_abort = true; }
     return false;
 }
 
@@ -2456,6 +2632,7 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
             }
             return;
         }
+        if check_std_pure_call(db, st, plan_idx, node_id) { return; }
         // abs and clamp, which Hiss does not define, were written as calls
         // to unknown Lean functions.
         let base = strip_ns_prefix(name);
@@ -2464,6 +2641,7 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
         mark_skip_callee(st.plans[plan_idx], what, name, sp);
         return;
     }
+    if st.plans[callee_idx].std_decl && !check_std_decl_call(db, st, plan_idx, node_id, callee_idx) { return; }
     // Where one value goes, Goose takes the call's first result; hiss would
     // write the call as all of them.
     if decl_result_count(db, st.plans[callee_idx].fn_node) > 1 && !call_gives_all_results(db, node_id) {
@@ -5626,6 +5804,19 @@ recursive fn left_out_default_is_simple(db: const CompilerDb&, st: const Analysi
 // written at the call: each default must be one hiss writes inline, and
 // passes the caller's checks, which also record the constants it names (in
 // the declaring file's namespace, as the default's own spans have it).
+// A call's arguments but a trailing block, which goes to a generic
+// function's `F`, no parameter.
+fn count_value_args(db: const CompilerDb&, call_node: i32) -> i32 {
+    var count: i32 = 0;
+    var child = db.nodes[call_node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if db.nodes[child].kind != AstKind.TrailingBlock { count = inc_i32(count); }
+        child = db.nodes[child].next;
+    }
+    return count;
+}
+
 recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     guard !st.plans[plan_idx].skipped else { return; }
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
@@ -5637,6 +5828,14 @@ recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, p
     let sp = db.nodes[node_id].span;
     if argc < count_required_params(db, fn_node) {
         mark_skip_callee(st.plans[plan_idx], "too few arguments in a call to ", name, sp);
+        return;
+    }
+    // More arguments than the function takes: hiss resolved the call to a
+    // function of that name that Goose would not call (a call of the
+    // builtin `format` with four arguments to a two-parameter `format`
+    // hook of another namespace), and would write it with them.
+    if count_value_args(db, node_id) > count_fn_params(db, fn_node) {
+        mark_skip_callee(st.plans[plan_idx], "too many arguments in a call to ", name, sp);
         return;
     }
     let caller = st.plans[plan_idx].fn_node;
@@ -5724,6 +5923,8 @@ fn push_fn_plan(db: const CompilerDb&, st: AnalysisState&, mono_nodes: const i32
     let is_m = i32_in_slice(mono_nodes, cur);
     var mname: u8[..128] = [];
     if is_m { copy_bounded_str(mname, trim_ascii_ws(text_of(db, db.nodes[cur].span))); }
+    let std_decl = db.files[fi].is_std_decls;
+    let std_model = std_decl && std_model_lean_name(effective_fn_ns(db, cur, fi), trim_ascii_ws(text_of(db, db.nodes[cur].span))).len > 0;
     st.plans.push(FnPlan {
         fn_node:   cur,
         fn_sym:    fn_sym,
@@ -5731,6 +5932,8 @@ fn push_fn_plan(db: const CompilerDb&, st: AnalysisState&, mono_nodes: const i32
         selected:  db.files[fi].is_target,
         mono_name: mname,
         is_mono:   is_m,
+        std_decl:  std_decl,
+        std_model: std_model,
         ..
     });
     if fn_sym >= 0 && fn_sym < st.sym_to_plan.len && st.sym_to_plan[fn_sym] < 0 {
@@ -6350,6 +6553,7 @@ fn analyze_functions_mono(
     for i in st.plans.len {
         if st.plans[i].selected { check_fn_header(db, st.plans[i], st.allow_io); }
     }
+    prepare_std_models(db, st);
     mark_type_overloads(db, st);
     close_callee_closure(db, st, has_filter, mono_templates, mono_nodes);
     apply_view_skips(st);

@@ -1190,6 +1190,275 @@ def resizeCap {α : Type} {cap : Nat} (a : CapArray α cap) (n : Int64) (v : α)
     .error .outOfBounds
 
 -- ---------------------------------------------------------------------------
+-- Goose's standard library (docs/goose_spec.md §12): functions hiss writes a
+-- call of as one of these, where the call reaches std's. Each computes what
+-- std's Goose source does, in goose's stdlib/std.goose and stdlib/binary.goose.
+-- ---------------------------------------------------------------------------
+
+/-- `rotl(x, n)` of a `u32` (`docs/goose_spec.md` §12, std's `rotl`): `x`'s bits rotated
+left by `n`, a count of any integer type. std masks `n & 31` in `n`'s own type, which in
+two's complement is `n` modulo 32, so a negative count turns the other way (§6.1). -/
+def rotl32 {β : Type} [ShiftCount β] (x : UInt32) (n : β) : UInt32 :=
+  UInt32.ofBitVec (x.toBitVec.rotateLeft (Int.emod (ShiftCount.toIntCount n) 32).toNat)
+
+/-- `rotr(x, n)` of a `u32` (`docs/goose_spec.md` §12, std's `rotr`): `x`'s bits rotated
+right by `n` modulo 32, as `rotl32`. -/
+def rotr32 {β : Type} [ShiftCount β] (x : UInt32) (n : β) : UInt32 :=
+  UInt32.ofBitVec (x.toBitVec.rotateRight (Int.emod (ShiftCount.toIntCount n) 32).toNat)
+
+/-- `rotl(x, n)` of a `u64` (`docs/goose_spec.md` §12, std's `rotl`): `x`'s bits rotated
+left by `n` modulo 64, std's `n & 63`. -/
+def rotl64 {β : Type} [ShiftCount β] (x : UInt64) (n : β) : UInt64 :=
+  UInt64.ofBitVec (x.toBitVec.rotateLeft (Int.emod (ShiftCount.toIntCount n) 64).toNat)
+
+/-- `rotr(x, n)` of a `u64` (`docs/goose_spec.md` §12, std's `rotr`): `x`'s bits rotated
+right by `n` modulo 64. -/
+def rotr64 {β : Type} [ShiftCount β] (x : UInt64) (n : β) : UInt64 :=
+  UInt64.ofBitVec (x.toBitVec.rotateRight (Int.emod (ShiftCount.toIntCount n) 64).toNat)
+
+/-- `byte_swap(x)` of a `u16` (`docs/goose_spec.md` §12, std's `byte_swap`): its two bytes
+in the opposite order. -/
+def byte_swap16 (x : UInt16) : UInt16 :=
+  (x <<< 8) ||| (x >>> 8)
+
+/-- `byte_swap(x)` of a `u32` (`docs/goose_spec.md` §12, std's `byte_swap`): its four bytes
+in the opposite order. -/
+def byte_swap32 (x : UInt32) : UInt32 :=
+  (x <<< 24) ||| ((x &&& (0xFF00 : UInt32)) <<< 8) ||| ((x >>> 8) &&& (0xFF00 : UInt32)) ||| (x >>> 24)
+
+/-- `byte_swap(x)` of a `u64` (`docs/goose_spec.md` §12, std's `byte_swap`): its eight bytes
+in the opposite order. -/
+def byte_swap64 (x : UInt64) : UInt64 :=
+  ((byte_swap32 x.toUInt32).toUInt64 <<< 32) ||| (byte_swap32 (x >>> 32).toUInt32).toUInt64
+
+/-- `position(xs, v)` (`docs/goose_spec.md` §12, std's `position`): the first index `i`
+with `xs[i] == v`, `-1` if there is none. -/
+def position {α : Type} [BEq α] (xs : Array α) (v : α) : Int64 :=
+  match xs.findIdx? (· == v) with
+  | some i => Int64.ofNat i
+  | none => -1
+
+/-- The first `i` from `i` on with `xs[i..i + sub.len] == sub`, `-1` if none: the loop of
+std's `find` (`docs/goose_spec.md` §12), `fuel` bounding its trips. -/
+def findFrom {α : Type} [BEq α] (xs sub : Array α) (i : Nat) : Nat → Int64
+  | 0 => -1
+  | fuel + 1 =>
+      if i + sub.size ≤ xs.size then
+        if xs.extract i (i + sub.size) == sub then Int64.ofNat i else findFrom xs sub (i + 1) fuel
+      else
+        -1
+
+/-- `find(xs, sub)` (`docs/goose_spec.md` §12, std's `find`): the index of the first
+occurrence of `sub` in `xs`, `0` for an empty `sub`, `-1` if there is none. -/
+def find {α : Type} [BEq α] (xs sub : Array α) : Int64 :=
+  if sub.size = 0 then 0 else findFrom xs sub 0 (xs.size + 1)
+
+/-- The last `i` below `i` with `xs[i..i + sub.len] == sub`, `-1` if none: the loop of
+std's `rfind` (`docs/goose_spec.md` §12). -/
+def rfindFrom {α : Type} [BEq α] (xs sub : Array α) : Nat → Int64
+  | 0 => -1
+  | i + 1 => if xs.extract i (i + sub.size) == sub then Int64.ofNat i else rfindFrom xs sub i
+
+/-- `rfind(xs, sub)` (`docs/goose_spec.md` §12, std's `rfind`): the index of the last
+occurrence of `sub` in `xs`, `xs.len` for an empty `sub`, `-1` if there is none. -/
+def rfind {α : Type} [BEq α] (xs sub : Array α) : Int64 :=
+  if sub.size = 0 then Int64.ofNat xs.size
+  else if xs.size < sub.size then -1
+  else rfindFrom xs sub (xs.size - sub.size + 1)
+
+/-- `starts_with(xs, p)` (`docs/goose_spec.md` §12, std's `starts_with`): whether `xs`
+begins with `p`. -/
+def starts_with {α : Type} [BEq α] (xs p : Array α) : Bool :=
+  decide (p.size ≤ xs.size) && xs.extract 0 p.size == p
+
+/-- `ends_with(xs, p)` (`docs/goose_spec.md` §12, std's `ends_with`): whether `xs` ends
+with `p`. -/
+def ends_with {α : Type} [BEq α] (xs p : Array α) : Bool :=
+  decide (p.size ≤ xs.size) && xs.extract (xs.size - p.size) xs.size == p
+
+/-- The comparison of `a` and `b` from byte `i` on, `fuel` bounding its trips: std's
+`compare` loop (`docs/goose_spec.md` §12), then the shorter first. -/
+def compareBytesFrom (a b : Array UInt8) (i : Nat) : Nat → Int64
+  | 0 => if a.size < b.size then -1 else if b.size < a.size then 1 else 0
+  | fuel + 1 =>
+      if h : i < a.size ∧ i < b.size then
+        if a[i] < b[i] then -1 else if b[i] < a[i] then 1 else compareBytesFrom a b (i + 1) fuel
+      else if a.size < b.size then -1 else if b.size < a.size then 1 else 0
+
+/-- `compare(a, b)` (`docs/goose_spec.md` §12, std's `compare`): bytewise lexicographic
+order, `-1`, `0` or `1`, a prefix before what it begins. Not `Hiss.compare`: with `Hiss` open,
+a pattern would take `compare` for that and Lean's `compare`. -/
+def compare_bytes (a b : Array UInt8) : Int64 :=
+  compareBytesFrom a b 0 (Nat.min a.size b.size)
+
+/-- `binary::u16le(data, at)` (`docs/goose_spec.md` §12, §10.4, std's `binary`): the
+little-endian `u16` at `at`, `data[at]` and `data[at + 1]` each bounds-checked. -/
+def binary_u16le (data : Array UInt8) (pos : Int64) : Res UInt16 := do
+  let lo ← Hiss.get data pos
+  let hi ← Hiss.get data (pos + 1)
+  return lo.toUInt16 ||| (hi.toUInt16 <<< 8)
+
+/-- `binary::u32le(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u16le`s, at `at`
+and `at + 2`. -/
+def binary_u32le (data : Array UInt8) (pos : Int64) : Res UInt32 := do
+  let lo ← binary_u16le data pos
+  let hi ← binary_u16le data (pos + 2)
+  return lo.toUInt32 ||| (hi.toUInt32 <<< 16)
+
+/-- `binary::u64le(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u32le`s, at `at`
+and `at + 4`. -/
+def binary_u64le (data : Array UInt8) (pos : Int64) : Res UInt64 := do
+  let lo ← binary_u32le data pos
+  let hi ← binary_u32le data (pos + 4)
+  return lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+
+/-- `binary::u16be(data, at)` (`docs/goose_spec.md` §12, §10.4): the big-endian `u16` at
+`at`, `data[at]` and `data[at + 1]` each bounds-checked. -/
+def binary_u16be (data : Array UInt8) (pos : Int64) : Res UInt16 := do
+  let hi ← Hiss.get data pos
+  let lo ← Hiss.get data (pos + 1)
+  return (hi.toUInt16 <<< 8) ||| lo.toUInt16
+
+/-- `binary::u32be(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u16be`s, at `at`
+and `at + 2`. -/
+def binary_u32be (data : Array UInt8) (pos : Int64) : Res UInt32 := do
+  let hi ← binary_u16be data pos
+  let lo ← binary_u16be data (pos + 2)
+  return (hi.toUInt32 <<< 16) ||| lo.toUInt32
+
+/-- `binary::u64be(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u32be`s, at `at`
+and `at + 4`. -/
+def binary_u64be (data : Array UInt8) (pos : Int64) : Res UInt64 := do
+  let hi ← binary_u32be data pos
+  let lo ← binary_u32be data (pos + 4)
+  return (hi.toUInt64 <<< 32) ||| lo.toUInt64
+
+/-- The digits of `x` in `base` before `acc`, most significant first, letters lower-case
+from 10: std's digit loop (`docs/goose_spec.md` §12), `fuel` bounding its trips, 64 being
+enough for a `u64` in any base from 2. -/
+def uintDigits (base : Nat) : Nat → Nat → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | fuel + 1, x, acc =>
+      if x = 0 then acc
+      else
+        let d := x % base
+        let c : UInt8 := if d < 10 then (48 + d).toUInt8 else (87 + d).toUInt8
+        uintDigits base fuel (x / base) (c :: acc)
+
+/-- The text of `v` in `base` (2..36): `0`, or its digits (`docs/goose_spec.md` §12). -/
+def uintText (v : UInt64) (base : Nat) : List UInt8 :=
+  if v = 0 then [48] else uintDigits base 64 v.toNat []
+
+/-- `format_uint(out, v, base, width, padc)` into a growable byte array
+(`docs/goose_spec.md` §12, std's `format_uint`): the digits of `v` in `base`,
+right-aligned in `width` with `padc`, appended to `out`. A base outside 2..36 aborts. -/
+def format_uint (out : Array UInt8) (v : UInt64) (base width : Int64) (padc : UInt8) : Res (Array UInt8) :=
+  if base.toInt < 2 ∨ 36 < base.toInt then
+    .error .abort
+  else
+    let ds := uintText v base.toInt.toNat
+    .ok (out ++ Array.replicate (width.toInt - ds.length).toNat padc ++ ds.toArray)
+
+/-- `format_int(out, v, base, width, padc)` into a growable byte array
+(`docs/goose_spec.md` §12, std's `format_int`): a negative `v` puts its sign in front of
+any padding (`-0042`), then its magnitude, taken in unsigned arithmetic, which holds
+`i64.min`'s, in `width - 1`. A base outside 2..36 aborts. -/
+def format_int (out : Array UInt8) (v : Int64) (base width : Int64) (padc : UInt8) : Res (Array UInt8) :=
+  if base.toInt < 2 ∨ 36 < base.toInt then
+    .error .abort
+  else if v < 0 then
+    format_uint (out.push 45) (0 - v.toUInt64) base (if width > 0 then width - 1 else 0) padc
+  else
+    format_uint out v.toUInt64 base width padc
+
+/-- The base64 character of a 6-bit value (`docs/goose_spec.md` §12, std's
+`base64::symbol`, RFC 4648 table 1). -/
+def base64Symbol (b : UInt8) : UInt8 :=
+  if b < 26 then b + 65 else if b < 52 then b + 71 else if b < 62 then b - 4 else if b == 62 then 43 else 47
+
+/-- The 6-bit value of a base64 character, `255` for any other byte (`docs/goose_spec.md`
+§12, std's `base64::value`). -/
+def base64Value (c : UInt8) : UInt8 :=
+  if c - 65 < 26 then c - 65
+  else if c - 97 < 26 then c - 71
+  else if c - 48 < 10 then c + 4
+  else if c == 43 then 62
+  else if c == 47 then 63
+  else 255
+
+/-- The text of `src` from byte `i` on after `acc`: four characters for every three bytes,
+the last group padded with `=` (`docs/goose_spec.md` §12), `fuel` bounding its trips. -/
+def base64EncodeFrom (src : Array UInt8) : Nat → Nat → Array UInt8 → Array UInt8
+  | 0, _, acc => acc
+  | fuel + 1, i, acc =>
+      if i + 3 ≤ src.size then
+        let s0 := src.getD i 0
+        let s1 := src.getD (i + 1) 0
+        let s2 := src.getD (i + 2) 0
+        let acc := acc.push (base64Symbol (s0 >>> 2)) |>.push (base64Symbol (((s0 &&& 3) <<< 4) ||| (s1 >>> 4)))
+        let acc := acc.push (base64Symbol (((s1 &&& 15) <<< 2) ||| (s2 >>> 6))) |>.push (base64Symbol (s2 &&& 63))
+        base64EncodeFrom src fuel (i + 3) acc
+      else if i < src.size then
+        let s0 := src.getD i 0
+        let two := i + 2 = src.size
+        let s1 : UInt8 := if two then src.getD (i + 1) 0 else 0
+        let acc := acc.push (base64Symbol (s0 >>> 2)) |>.push (base64Symbol (((s0 &&& 3) <<< 4) ||| (s1 >>> 4)))
+        (acc.push (if two then base64Symbol ((s1 &&& 15) <<< 2) else 61)).push 61
+      else
+        acc
+
+/-- `base64::encode(out, src)` (`docs/goose_spec.md` §12, std's `base64`): the base64 text
+of `src` appended to `out` (RFC 4648 §4). -/
+def base64_encode (out src : Array UInt8) : Array UInt8 :=
+  base64EncodeFrom src (src.size / 3 + 1) 0 out
+
+/-- The bytes of the groups of four characters of `body` from `i` on after `acc`, and the
+OR of their values with `seen`, `255` where one is no base64 character (`docs/goose_spec.md`
+§12), `fuel` bounding its trips. -/
+def base64DecodeFrom (body : Array UInt8) : Nat → Nat → UInt8 → Array UInt8 → UInt8 × Array UInt8
+  | 0, _, seen, acc => (seen, acc)
+  | fuel + 1, i, seen, acc =>
+      if i + 4 ≤ body.size then
+        let a := base64Value (body.getD i 0)
+        let b := base64Value (body.getD (i + 1) 0)
+        let c := base64Value (body.getD (i + 2) 0)
+        let d := base64Value (body.getD (i + 3) 0)
+        let acc := acc.push ((a <<< 2) ||| (b >>> 4)) |>.push ((b <<< 4) ||| (c >>> 2)) |>.push ((c <<< 6) ||| d)
+        base64DecodeFrom body fuel (i + 4) (seen ||| a ||| b ||| c ||| d) acc
+      else
+        (seen, acc)
+
+/-- `base64::decode(out, src)` (`docs/goose_spec.md` §12, std's `base64`): whether `src` is
+valid base64, whole groups of four characters, the last of which may end in one or two `=`,
+and `out` with the bytes it encodes appended, or `out` as it was where it is not valid. The
+unused bits of the last group are not checked. -/
+def base64_decode (out src : Array UInt8) : Bool × Array UInt8 :=
+  if src.size % 4 ≠ 0 then
+    (false, out)
+  else
+    let padding : Nat :=
+      if src.size > 0 ∧ src.getD (src.size - 1) 0 == 61 then
+        (if src.getD (src.size - 2) 0 == 61 then 2 else 1)
+      else
+        0
+    let bodyLen := src.size - (if padding > 0 then 4 else 0)
+    let tail := src.extract bodyLen (src.size - padding)
+    let (seen, bytes) := base64DecodeFrom (src.extract 0 bodyLen) (bodyLen / 4 + 1) 0 0 #[]
+    if seen == 255 then
+      (false, out)
+    else if tail.size ≥ 2 then
+      let a := base64Value (tail.getD 0 0)
+      let b := base64Value (tail.getD 1 0)
+      let c := if tail.size = 3 then base64Value (tail.getD 2 0) else 0
+      if (a ||| b ||| c) == 255 then
+        (false, out)
+      else
+        let bytes := bytes.push ((a <<< 2) ||| (b >>> 4))
+        (true, out ++ (if tail.size = 3 then bytes.push ((b <<< 4) ||| (c >>> 2)) else bytes))
+    else
+      (true, out ++ bytes)
+
+-- ---------------------------------------------------------------------------
 -- Reusable Int64, Res, division, and shift-count lemmas
 -- ---------------------------------------------------------------------------
 

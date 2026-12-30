@@ -114,6 +114,31 @@ helpers for `--mode debug`:
   returning `.error .assertFailed` when `c` is false. `min`, `max`, `div_euclid`,
   `rem`, `abort`, and `panic` map to `Hiss` helpers. `print` stays skipped by
   default unless `--io` is passed.
+- **Calls into std (§12):** hiss reads no std module. A call of a function the
+  program does not declare is written as a `Hiss` model of std's function where
+  it reaches std's: hiss read every module the program imports, std's aside;
+  the call names std's namespace (`binary::u32be`, `::position`), or,
+  unqualified or as a method (`s.ends_with(p)`), a global function of std,
+  which neither the caller's namespace (in the program or another std module:
+  regex's `find`) nor a nested function declares too (§11.1); and its
+  arguments have types the model computes. Models: `rotl`, `rotr` and
+  `byte_swap` by width (`Hiss.rotl32`, ...; the count of any integer type,
+  modulo the width), `position`, `find`, `rfind`, `starts_with` and `ends_with`
+  over arrays of integers or bools, `compare` of byte strings, and binary's
+  readers (`Hiss.binary_u32be`, which aborts past the end). Any other call is
+  skipped as before.
+  For the functions that write a growable byte array or reach the OS, hiss
+  adds std's declarations of those a program calls and does not declare
+  (`add_std_decls`), each in a file named as its std module (`stdlib/os.goose`)
+  at its line there, and the calls are those of a declared function: defaults
+  written out, arguments widened, the array written back, effects carried to
+  the caller. `random_bytes` and `mul_add` are std's own extern fns, declared
+  opaque as any extern is (an `IO` action under `--io`; `noncomputable`, as
+  its rounding is the platform's). `format_int`, `format_uint` and base64's
+  `encode` and `decode`, declared at the instance whose `out` is a growable
+  byte array, are calls of `Hiss.format_int` and the like, never declared; an
+  `out` that is a limited array, whose capacity Goose checks at each push,
+  skips the caller.
 - **`extern fn` (§7.10):** a C function, declared `opaque`: a constant of its
   translated type whose value no proof can see, which takes no axiom. Mutable
   parameters are results, as for any function. `extern pure fn` promises no

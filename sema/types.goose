@@ -1123,6 +1123,42 @@ fn infer_extra_builtin(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, name: const
     return unknown_ty(), false;
 }
 
+// The type of a call into std that hiss writes as a Hiss model
+// (std_pure_model_ns, sema/aborts.goose check_std_pure_call), at the
+// arity std declares, and what its arguments take: a count of rotl or rotr
+// that is an untyped constant is an i64, as an integer generic parameter
+// is (goose_spec.md §7.1); position's value takes the element type; and
+// binary's position is an index (§10.4). Other argument types are refused
+// where the call is checked.
+fn infer_std_pure_call(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, name: const u8[:], argc: i32) -> TypeDesc, bool {
+    let bare = strip_ns_prefix(name);
+    let home = std_pure_model_ns(bare);
+    guard home != "-" && argc == (if bare == "byte_swap" { 1 } else { 2 }) else { return unknown_ty(), false; }
+    let a0 = db.nodes[node_id].first;
+    let a1 = if a0 >= 0 { db.nodes[a0].next } else { -1 };
+    let t0 = infer_expr(db, ctx, a0, unknown_ty());
+    if bare == "byte_swap" { return record_node_ty(db, node_id, prim_ty(t0.kind)), true; }
+    if bare == "rotl" || bare == "rotr" {
+        let t1 = infer_expr(db, ctx, a1, unknown_ty());
+        if t1.kind == TyKind.IntLit { mark_coercion(db, a1, TyKind.I64); }
+        return record_node_ty(db, node_id, prim_ty(t0.kind)), true;
+    }
+    if home.len > 0 {
+        infer_expr(db, ctx, a1, prim_ty(TyKind.I64));
+        mark_index_coercion(db, a1);
+        let rk = if bare == "u16be" || bare == "u16le" { TyKind.U16 } else if bare == "u32be" || bare == "u32le" { TyKind.U32 } else { TyKind.U64 };
+        return record_node_ty(db, node_id, prim_ty(rk)), true;
+    }
+    if bare == "position" {
+        let ek = if t0.kind == TyKind.ByteSlice || t0.kind == TyKind.ByteBuf { TyKind.U8 } else { t0.elem_kind };
+        infer_expr(db, ctx, a1, prim_ty(ek));
+        return record_node_ty(db, node_id, prim_ty(TyKind.I64)), true;
+    }
+    infer_expr(db, ctx, a1, unknown_ty());
+    let rk = if bare == "starts_with" || bare == "ends_with" { TyKind.Bool } else { TyKind.I64 };
+    return record_node_ty(db, node_id, prim_ty(rk)), true;
+}
+
 fn infer_call_expr(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, expected: TypeDesc) -> TypeDesc {
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     if name == "assert" && db.nodes[node_id].kind == AstKind.CallExpr {
@@ -1161,6 +1197,10 @@ fn infer_call_expr(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, expected: TypeD
         }
         let etd, eok = infer_extra_builtin(db, ctx, node_id, name, argc, expected);
         if eok { return etd; }
+    }
+    if fn_node < 0 {
+        let std_td, std_ok = infer_std_pure_call(db, ctx, node_id, name, argc);
+        if std_ok { return std_td; }
     }
     infer_call_args(db, ctx, node_id, fn_node);
     if fn_node < 0 {

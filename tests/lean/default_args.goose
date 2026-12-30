@@ -16,6 +16,7 @@
 // CHECK: default_arg_written_ok
 // CHECK: default_arg_call_skip_ok
 // CHECK: default_arg_local_skip_ok
+// CHECK: too_many_args_skip_ok
 // CHECK: default_arg_other_ns_ok
 
 import std;
@@ -148,6 +149,14 @@ fn main() {
         "let LIMIT: i64 = 40; fn clip(n: i64, limit: i64 = LIMIT) -> i64 { if n > limit { return limit; } return n; } fn f(n: i64) -> i64 { let LIMIT = 3; return clip(n) + LIMIT; }",
         "-- hiss: skipped f: unsupported default argument limit",
         "default_arg_local_skip_ok",
+    );
+    // A call with more arguments than the function of its name that hiss
+    // finds takes is no call of that function: here the builtin `format`,
+    // beside another namespace's two-parameter `format`.
+    check_skip(
+        "fn net::format(out: u8[>..]&, a: i64) { out.push(1); } fn f(out: u8[>..]&, n: i64) { format(out, \"{\", n, \"}\"); }",
+        "-- hiss: skipped f: unsupported too many arguments in a call to format",
+        "too_many_args_skip_ok",
     );
 
     // A default names what the callee's namespace declares, following imports.
