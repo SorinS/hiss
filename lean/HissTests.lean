@@ -67,3 +67,5 @@ import HissTests.Gen.Guards
 import HissTests.GuardsProps
 import HissTests.Gen.LoopBreaks
 import HissTests.LoopBreaksProps
+import HissTests.Gen.LimitedCapacity
+import HissTests.LimitedCapacityProps
