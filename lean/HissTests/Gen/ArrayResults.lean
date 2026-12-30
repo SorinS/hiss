@@ -146,15 +146,21 @@ def after_eq (s : Array UInt8) : Res (Array UInt8 × Bool) := do
 def take_word (dst : Array UInt8) (s : Array UInt8) : Res (Array UInt8 × Int64 × Array UInt8) := do
   let mut dst := dst
   let mut i : Int64 := 0
-  repeat
-    let _h0 ← if i < (Hiss.len s) then do
-      let _h1 ← Hiss.get (s) (i)
-      pure (((_h1) != (32)) : Bool)
-    else pure false
-    if !(_h0) then
-      break
-    dst := dst.push ((← Hiss.get s i))
-    i := i + (1)
+  let rec _loop0 (dst : type_of% dst) (i : type_of% i) : Res (type_of% dst × type_of% i) := do
+    let mut dst := dst
+    let mut i := i
+    if i < (Hiss.len s) then
+      if !((← Hiss.get s i) != 32) then
+        return (dst, i)
+      dst := dst.push ((← Hiss.get s i))
+      i := i + (1)
+      return (← _loop0 dst i)
+    return (dst, i)
+  termination_by Hiss.trips i (Hiss.len s)
+  decreasing_by all_goals hiss_up
+  let (_h1, _h2) ← _loop0 dst i
+  dst := _h1
+  i := _h2
   let mut rest : Array UInt8 := (#[] : Array UInt8)
   if i < (Hiss.len s) then
     rest := rest ++ ((← Hiss.slice s (i + 1) (Hiss.len s)))
