@@ -372,6 +372,63 @@ reaching its end. A `break` that leaves a `block { }` skips its function: hiss
 writes the block's statements in line, where Lean's `break` would leave the
 loop around them. So does a `break` with a value, which hiss would drop.
 
+## Constants initialized by a call
+
+A global's initializer may call functions. Goose runs it once, before
+`main`, after the globals declared before it, imported files first; naming
+a global before its initializer has run is a compile error, also from a
+function that initializer calls; and an initializer that aborts ends the
+program there, before `main` (`docs/goose_spec.md` §11.1); a `const` of flat
+fixed type whose initializer the compiler evaluates is stored in static
+data, which changes when it is computed, not what. An initializer that
+reads no global variable and does no I/O has no input: it computes the same
+in every run. Either it never aborts, and its value is the constant's in
+every run, or it always aborts, and no function of the program ever runs.
+
+So where each function an initializer calls is one hiss translates, the
+constant is the Lean def of the initializer
+(`def TABLE : Array UInt32 := make_table`): the function is not skipped,
+does no I/O, writes no reference parameter, has one result that the
+constant's type takes as it is (a scalar may widen; an array adapted to
+another length or capacity is not written), reads no global variable (whose
+value would then depend on the initializers before it), and is in no call
+cycle. Where one may abort (`call_init_may_abort`: a function that may, an
+argument that must fit a limited parameter), the def is the initializer's
+value where it does not abort and the type's default where it does:
+
+```lean
+def CRC32_TABLE : Array UInt32 :=
+  match (show Res (Array UInt32) from do
+    return (← crc32_make_table)) with
+  | .ok v => v
+  | .error _ => default
+```
+
+That is Goose's value in every run that reaches a function, which is every
+run where a translated function's behaviour can be observed: when the
+initializer aborts, the program ends before `main` and no function runs to
+read the default. A type with no Lean default (`Inhabited`) leaves such a
+constant out; every type hiss declares has one (structures and inductives
+derive it). `classify_consts` takes such a constant as declared
+(`SYM_FLAG_CONST_CALL`), and `settle_call_consts` leaves it out once the
+functions are analyzed if a call is not one hiss translates
+(`call_const_problem`), with each constant naming it; a function naming one
+is skipped with the call's reason ("constant TABLE: initializer: call to
+make_table, which hiss skips"), and another round of the analysis follows.
+
+A function naming such a constant has the functions its initializer calls
+as callees (`record_const_callees`, `AnalysisState.callee_via`): the callee
+closure brings them into the module (also from another file, following
+imports), they come first in the topological order, and their skip skips
+the function, and their aborts do not reach it (the constant is a value,
+which no run reads where they abort). `emit_lean_module` writes
+the constant right after the last function it needs (`write_ready_consts`),
+so before every function naming it, and a constant naming one
+(`SYM_FLAG_CONST_DEFER`) after that one. The def is a `def`, never an
+`abbrev`: Lean compiles it without evaluating it, so a table a loop builds
+costs the module's build nothing; only what runs it (`#eval`, `#guard`,
+`decide`) evaluates it.
+
 ## Repository layout for downstream proofs
 
 `hiss` keeps `lean/Hiss/` (core Prelude and tests), `lean/HissTests/` (golden
@@ -491,8 +548,9 @@ or reports it:
   `-- hiss: skipped struct Opt: unsupported field Opt.a: i64? (f.goose:1:14)`.
   These are structs and enums of a type hiss does not translate (the field
   or variant why), type aliases of one, constants it cannot declare at their
-  type (an initializer a `def` cannot evaluate: a call, an operation that may
-  abort), and global variables. A function using one is skipped, naming it.
+  type (an initializer a `def` cannot evaluate: an operation that may abort,
+  a call of a function that is no pure def), and global variables. A function
+  using one is skipped, naming it.
 - An `extern fn` has no body: it is declared opaque and listed in the header
   as `-- hiss: opaque <name>: ...`, or `-- hiss: builtin <name>: ...` when its
   calls are a `Hiss` builtin; `hiss check` reports it as `opaque (pure)`,
