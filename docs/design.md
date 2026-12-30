@@ -129,6 +129,7 @@ helpers for `--mode debug`:
 | `for`, `match`, aborting `&&`/`||`/`if` | `Hiss.rangeCount`, `match`, monadic lowering | Done |
 | `const u8[:]`, `u8[>..]&`, scalar `T&`, `const u8[:][:]` | `Array`, `Hiss.{len,get,resizeShrink,resizeFill}`, tuple rebind | Done |
 | `simd`/`inline`, generic fns (type arguments written or inferred), untyped parameters, `default<T>()`, `StringLit` | Monomorphized `def` (`f__u8_128`, `add__u8`), `Array.replicate`, byte `#[...]` | Done |
+| Block arguments and named function values (`each(xs) { x => ... }`, `apply(x, f)`) | A `def` lifted from the block (`blk__caller`), an instance per call (`each__blk`), captured variables threaded | Done |
 | Recursion, overloads, tagged `enum`, tail `match` | `def` with `termination_by` (decreasing recursion), else `partial def`; param-type mangling, `inductive` fields | Done |
 | Counted `while` loops | `for` over `Hiss.trips` (a counted range), else `let rec` with `termination_by` | Done |
 | Block-scoped `defer`, recursive lvalues, `f32`/`f64` | Watermarked LIFO defer, nested updates, `Float32`/`Float` | Done |
@@ -310,7 +311,7 @@ What hiss cannot be sure goose binds the same way it refuses, and the
 caller is skipped with the reason ("generic call whose type argument only a
 literal gives: store (T)"): a type parameter only a literal binds (a literal
 parameter, §7.7); two arguments binding one to two types; a function value
-or a block argument; an integer generic parameter; a parameter type that
+between the arguments; an integer generic parameter; a parameter type that
 mentions one otherwise (a generic struct's instance); an argument whose type
 hiss does not infer; a non-fixed variable passed to an untyped parameter,
 which binds it by reference (§4.1); a function whose result type goose
@@ -324,7 +325,52 @@ does not call. The byte-buffer specialization of a single `B&` parameter
 applies only to a generic function no call instantiated. A generic function
 is written only as its instances, under their own names, so it is no
 overload of its name's concrete functions: `fetch` beside `fetch<S>` (the
-same parameters and a function value) keeps its name and is not skipped. `sema/types.goose` keeps binary arithmetic at operand
+same parameters and a function value) keeps its name and is not skipped.
+
+A call that passes function values (§7.6) binds them, as goose does, to
+the type parameters no parameter's type names, in order: the named
+functions written after the arguments, then the trailing block. A named
+function is called by name wherever the instance calls the value (`F(x)`
+is `dbl(x)`, qualified so that the template's file reads it alike); calls
+passing the same function share the instance. A block is lifted into a
+function of the caller's module, in its file and namespace, so its names
+mean what they meant there (`blk__total`); its parameters are the block's,
+typed as each `F(...)` of the instance passes them (a fixed-size value's
+own type, a temporary's, a non-fixed variable by reference, §4.1), then the
+caller's variables the block names: a `var` by reference, so that what the
+block writes is threaded back as any `T&` argument is; a reference or a
+slice as it is; a `let` or a parameter of a primitive type by value. The
+instance, made for that call alone (`each__blk`), takes the same variables
+after its written parameters (before those left to their defaults), the
+call hands them on, and each `F(...)` becomes a call of the lifted function
+handing them to it: the block runs as often, and in the order, that the
+template calls it, in any context (a `while` condition, after `&&`). The
+block's value is the lifted function's result. hiss's checks of a call's
+arguments then apply to the instance's call: a variable the block reaches
+that another argument reaches too, one written, is left out (`bump(k) { v
+=> k += v; }`).
+
+`sema/blocks.goose` refuses what the lifted function would not mean, and
+the caller is skipped with the reason ("block argument that returns from
+the function it is written in: each"): a `return` in the block, which
+returns from the function the block is written in (§7.6, §7.9); a `break`
+or `continue` of no loop of the block; a `var` parameter; a block declaring
+the name of a caller's variable in scope; a variable hiss does not pass (a
+`let` struct or array, which a view may write, §9.5; a match binder; a `for
+&x` binder); a name of the block's that is neither a variable of the caller
+nor a global; a recursive caller, which the block may call back (a cycle
+this base writes in an order Lean rejects, until fix/mutual-recursion);
+a caller that declares functions, or that has a construct
+hiss does not parse (a `let x: i64;` would hide the variable the block
+names); a template that passes the value on, or whose instance would pass
+a block to it again (each round would make another instance); an argument
+of a type hiss does not infer, a constant (a literal
+parameter, §7.7), or calls passing different types; a block's value of no
+fixed-size type, or a constant, which goose adapts at each call; a template
+of no written result ending in a call of a block or function with a value;
+a `guard` that does not leave, in the block or in the template, which this
+base writes as an `if` the rest runs after (fix/guard-rest-of-block). A
+named function nested in another is refused too. `sema/types.goose` keeps binary arithmetic at operand
 width before applying implicit widening (`b - '0'` wraps at `u8` before widening
 to `UInt32`), skips `buf.cap` on growable buffers, allows returning non-aliasing
 `const` input slices alongside mutable buffer params, and types implicit tail
