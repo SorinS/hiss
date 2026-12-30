@@ -101,6 +101,28 @@ emitted code preserves exact Goose evaluation order. `defer` lowering uses a
 growable watermarked stack so nested blocks, `break`, `continue`, `return`, and
 tail expressions execute defers LIFO without leaking across sibling branches.
 
+## Blocks that reach their end
+
+`guard` guards the rest of the block it is in (`docs/goose_spec.md` §6.4):
+`guard c; rest` is `if c { rest }`, and `guard c else { s } rest` is
+`if c { rest } else { s }`. `emit/lean.goose` writes such a guard as that `if`,
+the rest of the block in its `then` branch (`write_guard_rest`): a block of its
+own for the defers declared in it, and in a `for &x` body each branch writes the
+element back. A guard whose else leaves on every path (`return`, `break`,
+`continue`, `abort()`, `panic()`, a `loop` no `break` leaves, or an `if` whose
+branches all leave; `block_leaves` in `sema/aborts.goose`) is written
+`if !(c) then s` with the rest after it, which means the same. `block_leaves`
+errs toward "may reach its end" (a `match`, a block and other loops are not
+looked into), which costs a level of nesting, never a meaning.
+
+A `loop` reaches its end where a `break` leaves it, rather than a loop or
+`block` inside it (`loop_falls`): the block it ends then runs its defers, and a
+`for &x` body its write-back, after the loop, and `return default` follows only
+a function's last loop that no `break` leaves. Unsure, a loop counts as
+reaching its end. A `break` that leaves a `block { }` skips its function: hiss
+writes the block's statements in line, where Lean's `break` would leave the
+loop around them. So does a `break` with a value, which hiss would drop.
+
 ## Repository layout for downstream proofs
 
 `hiss` keeps `lean/Hiss/` (core Prelude and tests), `lean/HissTests/` (golden
