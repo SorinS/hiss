@@ -104,6 +104,11 @@
 - [x] Block-scoped `defer` lowering (LIFO at block end, `break`, `continue`,
   `return`, and tail expressions; growable watermarked defer stack).
 - [x] Recursive `lvalue` updates (`a.b.c = v`, `a.b[i] = v`, `arr[i][j] = v`).
+- [x] `var` globals of scalars, enums and structs of them threaded through the
+  functions that use them (parameters, and results where written), their
+  initial values declared (`def counter'init`).
+- [ ] Globals holding arrays (views of them, capacity checks through them),
+  and globals a thread_fn or an initializer's call reaches.
 - [ ] `return E from f` → `ExceptT` tagged per target function.
 - [ ] Nested functions via explicit free-variable state threading.
 

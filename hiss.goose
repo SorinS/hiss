@@ -1629,6 +1629,9 @@ fn run_pipeline_on_db(
     var node_abort:  u8[>..]        = [];
     var views:       ViewLocal[>..] = [];
     var node_view:   i32[>..]       = [];
+    var gvars:       GlobalVar[>..] = [];
+    var g_uses:      u64[>..]       = [];
+    var g_writes:    u64[>..]       = [];
     var st = AnalysisState {
         plans:         plans,
         callees:       callees,
@@ -1640,6 +1643,9 @@ fn run_pipeline_on_db(
         node_abort:    node_abort,
         views:         views,
         node_view:     node_view,
+        gvars:         gvars,
+        g_uses:        g_uses,
+        g_writes:      g_writes,
         debug_mode:    opts.debug_mode,
         bounded_loops: opts.bounded_loops,
         allow_io:      opts.allow_io,
@@ -1977,6 +1983,9 @@ fn check_file_run(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&)
     var node_abort:  u8[>..]        = [];
     var views:       ViewLocal[>..] = [];
     var node_view:   i32[>..]       = [];
+    var gvars:       GlobalVar[>..] = [];
+    var g_uses:      u64[>..]       = [];
+    var g_writes:    u64[>..]       = [];
     var st = AnalysisState {
         plans:         plans,
         callees:       callees,
@@ -1988,6 +1997,9 @@ fn check_file_run(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&)
         node_abort:    node_abort,
         views:         views,
         node_view:     node_view,
+        gvars:         gvars,
+        g_uses:        g_uses,
+        g_writes:      g_writes,
         debug_mode:    opts.debug_mode,
         bounded_loops: opts.bounded_loops,
         allow_io:      opts.allow_io,

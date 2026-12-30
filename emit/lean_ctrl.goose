@@ -156,12 +156,39 @@ fn is_abort_callee_node(db: const CompilerDb&, st: const AnalysisState&, node_id
     return st.plans[idx].may_abort;
 }
 
+// Whether a call gives back more than its results: mutable reference
+// parameters, or globals the callee writes (plan_out_count), which hiss
+// binds after it, a statement of its own.
 fn call_has_mut_ref(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
     let k = db.nodes[node_id].kind;
     guard k == AstKind.CallExpr || k == AstKind.UfcsCallExpr else { return false; }
     let idx = find_plan_by_node(db, st, node_id);
-    return idx >= 0 && idx < st.plans.len && st.plans[idx].mut_ref_count > 0;
+    return call_out_count(db, st, node_id, idx) > 0;
+}
+
+// The globals a call passes after its arguments (plan_globals): for each
+// global the callee takes, the caller's variable for it, by its name. A
+// buffer method passes none (is_buf_method_call).
+fn write_global_args(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, pidx: i32, out: u8[>..]&) {
+    guard pidx >= 0 && pidx < st.plans.len && !is_buf_method_call(db, node_id) else { return; }
+    for g in st.gvars.len {
+        if plan_uses_global(st, pidx, g as i32) {
+            out.append(" ");
+            write_lean_ident(out, global_leaf(db, st.gvars[g].sym));
+        }
+    }
+}
+
+// A global a call gave back (collect_mut_ref_bindings_dyn's target `-2 -
+// g`), into the caller's variable for it.
+fn write_global_back(db: const CompilerDb&, st: const AnalysisState&, tgt: i32, tmp: const u8[:], depth: i32, out: u8[>..]&) {
+    let g = sub_i32(-2, tgt);
+    write_indent(out, depth);
+    write_lean_ident(out, global_leaf(db, st.gvars[g].sym));
+    out.append(" := ");
+    out.append(tmp);
+    out.append("\n");
 }
 
 recursive fn subtree_has_mut_ref(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
@@ -1315,7 +1342,10 @@ fn write_call_inline(
         ai = inc_i32(ai);
         child = db.nodes[child].next;
     }
-    if !is_assert && bname.len == 0 { write_default_args(db, st, node_id, pidx, out); }
+    if !is_assert && bname.len == 0 {
+        write_default_args(db, st, node_id, pidx, out);
+        write_global_args(db, st, node_id, pidx, out);
+    }
     if monadic || paren || first { out.append(")"); }
     if first { out.append(".1"); }
 }
@@ -2317,6 +2347,17 @@ fn collect_mut_ref_bindings_dyn(
             break;
         }
     }
+    // Then the globals the callee writes, which it gives back after its
+    // mutable references: target `-2 - g` (write_global_back).
+    guard !is_buf_method_call(db, rhs) else { return; }
+    for g in st.gvars.len {
+        if plan_writes_global(st, pidx, g as i32) {
+            var tb: u8[..64] = [];
+            write_tmp_name(ec, tb);
+            push_str_list(tmp_buf, tmp_offs, tmp_lens, tb[..]);
+            tgt_nodes.push(sub_i32(-2, g as i32));
+        }
+    }
 }
 
 fn write_call_target_buf(
@@ -2780,6 +2821,10 @@ fn emit_lower_call_mut_ref(
     for i in mr_offs.len {
         let an = mr_nodes[i];
         let tmp = get_str_list(mr_buf[..], mr_offs[..], mr_lens[..], i);
+        if an < -1 {
+            write_global_back(db, st, an, tmp, depth, out);
+            continue;
+        }
         let start = place_arg_start(pa_nodes, pa_start, an);
         if start >= 0 {
             write_place_arg_back(db, ec, an, iv_buf, iv_offs, iv_lens, start, tmp, depth, out);
@@ -2932,7 +2977,12 @@ recursive fn lower_call_expr(
         }
         di = inc_i32(di);
     }
-    if pidx >= 0 && pidx < st.plans.len && st.plans[pidx].mut_ref_count > 0 {
+    {
+        var ga: u8[>..] = [];
+        write_global_args(db, st, node_id, pidx, ga);
+        bapp(ec, call_buf, ga[..]);
+    }
+    if call_out_count(db, st, node_id, pidx) > 0 {
         emit_lower_call_mut_ref(db, st, ec, node_id, pidx, call_buf[..], pa_iv_buf[..], pa_iv_offs[..], pa_iv_lens[..], pa_nodes[..], pa_starts[..], depth, out, val);
         return;
     }

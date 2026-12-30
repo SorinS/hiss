@@ -121,6 +121,31 @@ helpers for `--mode debug`:
   one of which must be `distinct` there. hiss skips a call goose refuses,
   and a `distinct` parameter whose type holds no reference or slice, and
   translates the function as it would without `distinct`.
+- **Global variables (§11.1):** a `var` global is threaded through the
+  functions that use it, in their own bodies or in the functions they call
+  (sema/aborts.goose, plan_globals). Such a function takes the global as a
+  parameter after its own, under the global's name without its namespace;
+  one it writes it gives back after its results and mutable references, as
+  it gives back a mutable reference parameter, so `return`, loops written as
+  a `let rec` and `defer` carry it. A call passes the caller's value after
+  its arguments and defaults, and binds what comes back as a statement of
+  its own; an operand before it that reads the global, or a call that reads
+  it, is read first (Short-circuit and conditional lowering). The module
+  declares the value each global starts at, `def counter'init : Int64 :=
+  0`, its initializer or its type's default (the prime keeps the name from
+  every Goose name), and `main`'s wrapper passes those. A global is threaded where that is Goose's
+  value at `main` and the threading is the program's own: its initializer
+  is a value hiss writes in a `def` (no call); no global's initializer calls
+  a function that writes it, or gives it to a mutable parameter; no
+  `thread_fn` uses it (a thread program has globals of its own, §11.2); no
+  other declaration has its name; and its type holds no array, slice or
+  reference, so nothing views it but a reference argument. A function using
+  one hiss does not thread is skipped ("global mutable variable counter:
+  initializer: call to seed"), and so is one declaring a variable of a
+  global's name it takes, one naming a global with `::` or its namespace,
+  and a call giving a global by reference (or a place in it) to a function
+  that uses that global, unless both only read it: the global would be two
+  values.
 - **Assertions and built-ins:** `assert(c)` lowers to `Hiss.assert c : Res Unit`,
   returning `.error .assertFailed` when `c` is false. `min`, `max`, `div_euclid`,
   `rem`, `abort`, and `panic` map to `Hiss` helpers. `print` stays skipped by
@@ -193,6 +218,7 @@ helpers for `--mode debug`:
 | Recursion, overloads, tagged `enum`, tail `match` | `def` with `termination_by` (decreasing recursion), else `partial def`, a call cycle as one `mutual` block; param-type mangling, `inductive` fields | Done |
 | Counted `while` loops | `for` over `Hiss.trips` (a counted range), else `let rec` with `termination_by` | Done |
 | Block-scoped `defer`, recursive lvalues, `f32`/`f64` | Watermarked LIFO defer, nested updates, `Float32`/`Float` | Done |
+| `var` globals of scalars, enums and structs of them | Threaded parameters and results, `def g'init` | Done |
 | `const` bool/struct LUTs, `[v; n]` defaults, `val[^1..]` | Unescaped `#[true, false]`, struct lits, `Hiss.len - k` | Done |
 | `checkfree` facts, static `CapArray` enforcement | `CapArray` / obligations | Planned (Phase 2) |
 | Index types `u32 in pool` | `{i // i < pool.size}` | Planned (Phase 2) |
@@ -228,13 +254,15 @@ emitted code preserves exact Goose evaluation order. `defer` lowering uses a
 growable watermarked stack so nested blocks, `break`, `continue`, `return`, and
 tail expressions execute defers LIFO without leaking across sibling branches.
 
-A call that writes a variable through a mutable reference argument, and
-`xs.pop()`, are written as statements before the one holding them (`let (_h1,
-_h0) := f a` then `a := _h0`). Goose evaluates operands, arguments, fields and
+A call that writes a variable through a mutable reference argument, or a
+global it threads (Semantic model, "Global variables"), and `xs.pop()`, are
+written as statements before the one holding them (`let (_h1, _h0) := f a`
+then `a := _h0`). Goose evaluates operands, arguments, fields and
 results left to right, and reads a by-value operand before the operands after
 it run (§2, §7.3), so an operand to their left that reads the variable is bound
 to a temporary first (`let _h0 := a`), as are a compound assignment's old value
-and an element assignment's index. A slice or a reference is read where it is
+and an element assignment's index, and a call to its left whose callee reads
+a global that it writes (`let _h0 := peek counter`). A slice or a reference is read where it is
 used, as Goose reads it; but a slice keeps the length its array had, so a slice
 of a growable or limited array, or a slice expression (which hiss copies),
 before an operand that writes the array skips the function.
@@ -615,6 +643,10 @@ or reports it:
 
 - Every emitted declaration (`def`, `structure`, `inductive`, `abbrev`) is
   complete and well-typed.
+- A function with a `requires` clause is skipped: the clause is an assert
+  that runs first in the body (§7.17), which hiss does not write. With
+  results it is read as part of their type ("return type"), without them
+  as "requires or ensures clause".
 - A function with a block of more than 256 statements is skipped ("block
   longer than Lean's do elaborator takes"): Lean's `do` elaborator recurses
   about twice per statement of a block, within a default maxRecDepth of 512,
@@ -631,8 +663,9 @@ or reports it:
   These are structs and enums of a type hiss does not translate (the field
   or variant why), type aliases of one, constants it cannot declare at their
   type (an initializer a `def` cannot evaluate: an operation that may abort,
-  a call of a function that is no pure def), and global variables. A function
-  using one is skipped, naming it.
+  a call of a function that is no pure def), and global variables hiss does
+  not thread (Semantic model, "Global variables"). A function using one is
+  skipped, naming it.
 - An `extern fn` has no body: it is declared opaque and listed in the header
   as `-- hiss: opaque <name>: ...`, or `-- hiss: builtin <name>: ...` when its
   calls are a `Hiss` builtin; `hiss check` reports it as `opaque (pure)`,

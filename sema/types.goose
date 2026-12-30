@@ -28,6 +28,8 @@ struct ScopeEntry {
     is_var:         bool = false,
     is_slice_alias: bool = false,
     alias_root:     i32  = -1,
+    // A `var` global the function names (push_fn_globals): its symbol.
+    global_sym: i32 = -1,
 }
 
 struct TypeCtx {
@@ -741,6 +743,103 @@ fn const_value_desc(db: const CompilerDb&, sym: i32) -> TypeDesc {
     return untyped_global_ty(db, sym);
 }
 
+// A `var` global's type: the written one, else its initializer's, as a
+// local `var` takes it. A `var` is a value of its type, not a named
+// constant that adapts to each use (goose_spec.md §3.1): from an integer
+// constant expression it is an i64, or a u64 above i64.max.
+fn var_global_ty(db: const CompilerDb&, sym: i32) -> TypeDesc {
+    let tsp = db.symbols[sym].type_span;
+    guard trim_ascii_ws(text_of(db, tsp)).len == 0 else { return parse_type_desc(db, text_of(db, tsp), tsp.file_id); }
+    var td = untyped_global_ty(db, sym);
+    td.is_const = false;
+    guard td.kind == TyKind.IntLit else { return td; }
+    let decl = db.symbols[sym].decl_node;
+    let rhs = if decl >= 0 && decl < db.nodes.len { db.nodes[decl].first } else { -1 };
+    return prim_ty(untyped_int_const_ty(db, rhs));
+}
+
+// Whether a symbol is a `var` global (goose_spec.md §11.1).
+fn is_var_global_sym(db: const CompilerDb&, sym: i32) -> bool {
+    return sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && db.symbols[sym].is_var;
+}
+
+// A global's name without its namespace, `soft_only` of `var
+// detail::soft_only`, as a span of its declaration.
+fn global_leaf_span(db: const CompilerDb&, sym: i32) -> Span {
+    var sp = db.symbols[sym].name_span;
+    let t = text_of(db, sp);
+    var at: i64 = -1;
+    for i in t.len {
+        if t[i] == ':' { at = i; }
+    }
+    guard at >= 0 else { return sp; }
+    sp.at = add_i32(sp.at, inc_i64(at) as i32);
+    sp.len = sub_i32(sp.len, inc_i64(at) as i32);
+    return sp;
+}
+
+// The `var` globals a subtree names: identifiers the HIR pass resolved to
+// one, and the roots of assignment targets written as text (`gp.x = 3`)
+// that no other declaration takes.
+recursive fn collect_named_globals(db: const CompilerDb&, node_id: i32, out: i32[>..]&) {
+    guard node_id >= 0 && node_id < db.nodes.len else { return; }
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.Ident && is_var_global_sym(db, db.nodes[node_id].ref_sym) {
+        push_unique_sym(out, db.nodes[node_id].ref_sym);
+    }
+    if k == AstKind.AssignStmt {
+        let fid = db.nodes[node_id].span.file_id;
+        var rest = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+        for step in inc_i64(rest.len) {
+            let part, tail, has_comma = split_at_str(rest, ",");
+            let root = place_root_name(part);
+            let sym = if root.len > 0 { find_symbol_in_file(db, fid, root) } else { -1 };
+            if is_var_global_sym(db, sym) { push_unique_sym(out, sym); }
+            if !has_comma { break; }
+            rest = tail;
+        }
+    }
+    var child = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        collect_named_globals(db, child, out);
+        child = db.nodes[child].next;
+    }
+}
+
+fn push_unique_sym(out: i32[>..]&, sym: i32) {
+    for s in out {
+        if s == sym { return; }
+    }
+    out.push(sym);
+}
+
+// The `var` globals a function names (collect_named_globals), as variables
+// of its outermost scope, before its parameters: assignments, places and
+// operators type them as a local `var`, and a parameter or local of the
+// name hides them, as in Goose (goose_spec.md §11.1). hiss threads them
+// through the function (sema/aborts.goose, plan_globals). Two of one name
+// are left out.
+fn push_fn_globals(db: const CompilerDb&, ctx: TypeCtx&, fn_node: i32) {
+    var syms: i32[>..] = [];
+    collect_named_globals(db, fn_node, syms);
+    for s in syms {
+        let leaf = text_of(db, global_leaf_span(db, s));
+        var twice = false;
+        for t in syms {
+            if t != s && text_of(db, global_leaf_span(db, t)) == leaf { twice = true; }
+        }
+        if twice { continue; }
+        ctx.locals.push(ScopeEntry {
+            name:       global_leaf_span(db, s),
+            ty:         var_global_ty(db, s),
+            depth:      0,
+            is_var:     true,
+            global_sym: s,
+        });
+    }
+}
+
 fn infer_ident_ty(db: CompilerDb&, ctx: const TypeCtx&, node_id: i32) -> TypeDesc {
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     let fid = db.nodes[node_id].span.file_id;
@@ -757,6 +856,9 @@ fn infer_ident_ty(db: CompilerDb&, ctx: const TypeCtx&, node_id: i32) -> TypeDes
     let sym = find_symbol_in_file(db, fid, name);
     if sym >= 0 && sym < db.symbols.len {
         let sk = db.symbols[sym].kind;
+        if sk == SymKind.ConstSym && db.symbols[sym].is_var {
+            return record_node_ty(db, node_id, var_global_ty(db, sym));
+        }
         if sk == SymKind.ConstSym {
             let td = parse_type_desc(db, text_of(db, db.symbols[sym].type_span), db.symbols[sym].type_span.file_id);
             let res = if td.kind == TyKind.Void { untyped_global_ty(db, sym) } else { td };
@@ -2055,14 +2157,17 @@ fn place_root_name(t: const u8[:]) -> const u8[:] {
 
 // The first target of an assignment that writes a global variable, a place
 // whose root no local binds and names one (`counter += 1`, `gp.x = 3`,
-// `buf[0] = 1`); "" if none.
+// `buf[0] = 1`); "" if none. A global the function names is in its scope
+// (push_fn_globals) as one.
 fn assign_global_target(db: const CompilerDb&, ctx: const TypeCtx&, node_id: i32) -> const u8[:] {
     let fid = db.nodes[node_id].span.file_id;
     var rest = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     for step in inc_i64(rest.len) {
         let part, tail, has_comma = split_at_str(rest, ",");
         let root = place_root_name(part);
-        let sym = if root.len > 0 && find_local(db, ctx, root) < 0 { find_symbol_in_file(db, fid, root) } else { -1 };
+        let li = if root.len > 0 { find_local(db, ctx, root) } else { -1 };
+        if li >= 0 && ctx.locals[li].global_sym >= 0 { return root; }
+        let sym = if root.len > 0 && li < 0 { find_symbol_in_file(db, fid, root) } else { -1 };
         if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && db.symbols[sym].is_var { return root; }
         if !has_comma { break; }
         rest = tail;
@@ -2338,6 +2443,7 @@ fn type_check_function(db: CompilerDb&, fn_node: i32) {
         fn_node:   fn_node,
     };
     parse_ret_type_list_fn(db, fn_node, ctx.ret_kinds, ctx.ret_syms, ctx.ret_elems);
+    push_fn_globals(db, ctx, fn_node);
     var child = db.nodes[fn_node].first;
     var body_n: i32 = -1;
     for step in db.nodes.len {

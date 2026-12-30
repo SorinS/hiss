@@ -1887,6 +1887,10 @@ recursive fn parse_top_fn_ext(
     let eq_sym = if !has_body { find_top_level_tok(db, inc_i32(rparen), hdr_end, TOK_ASSIGN) } else { -1 };
     let ret_lim = if eq_sym >= 0 { eq_sym } else { hdr_end };
     let arrow = find_top_level_tok(db, inc_i32(rparen), ret_lim, TOK_ARROW);
+    // Without results, what stands before the body is a clause (`requires
+    // n > 0`, goose_spec.md §7.17), which no type takes in, as a result type
+    // takes it in after `->`.
+    if arrow < 0 && ret_lim > inc_i32(rparen) { all_mod = all_mod | FN_MOD_CLAUSE; }
     let ret_end = if arrow >= 0 { find_coro_clause_end(db, inc_i32(arrow), ret_lim) } else { ret_lim };
     let ret_span = if arrow >= 0 && ret_end > inc_i32(arrow) {
         span_of_range(db, inc_i32(arrow), ret_end)

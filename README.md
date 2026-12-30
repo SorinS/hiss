@@ -80,7 +80,7 @@ Run `lake update && lake build`. Download prebuilt `linux-x64`, `macos-arm64`, o
 - Constants initialized by a call: the Lean def of the call, after the function, where each function called is one hiss translates (no I/O, no global variable read), as Goose runs the initializer before `main`; one that may abort takes the type's default where it would, since the program then ends before `main`.
 - Generic functions: an instance per call, its type arguments written or inferred from the arguments as goose infers them (§7.7), untyped parameters typed by their arguments.
 - Skipped with stderr diagnostic: generic calls hiss is not sure it instantiates as goose does, overloads, recursion, `defer`, `return from`, floats, `const for`, non-byte indexing, reference rebinding `.=`, field/index assignment, a `break` out of a `block { }` or with a value, `.cap` of a `T[..]` or of an element or a call's result.
-- Every other declaration left out (a struct or enum of a type hiss does not translate, a constant it cannot declare, a global variable) is listed in the module's header, on stderr and by `hiss check`, which end with a summary line; `--strict` fails on any.
+- Every other declaration left out (a struct or enum of a type hiss does not translate, a constant it cannot declare, a global variable it does not thread) is listed in the module's header, on stderr and by `hiss check`, which end with a summary line; `--strict` fails on any.
 
 </details>
 

@@ -97,13 +97,6 @@ fn write_let_lhs(out: u8[>..]&, raw: const u8[:]) {
     out.append(")");
 }
 
-fn is_global_var_sym(db: const CompilerDb&, sym_id: i32) -> bool {
-    guard sym_id >= 0 && sym_id < db.symbols.len else { return false; }
-    let sym = db.symbols[sym_id];
-    return sym.is_var && sym.scope_depth == 0
-        && (sym.kind == SymKind.LocalSym || sym.kind == SymKind.ConstSym);
-}
-
 fn find_last_top_dot_str(s: const u8[:]) -> i64 {
     var depth: i32 = 0;
     var last:  i64 = -1;
@@ -182,7 +175,7 @@ recursive fn emit_lvalue_node_set(
     }
     let tk = db.nodes[target].kind;
     if tk == AstKind.Ident {
-        if is_global_var_sym(db, db.nodes[target].ref_sym) {
+        if is_unthreaded_global(db, st, db.nodes[target].ref_sym) {
             ec_set_err(ec, "global mutable state");
             return;
         }
@@ -339,7 +332,7 @@ fn write_mut_ref_rebind_call(
         return false;
     }
     let pidx = find_plan_by_node(db, st, node_id);
-    guard pidx >= 0 && st.plans[pidx].mut_ref_count > 0 else { return false; }
+    guard call_out_count(db, st, node_id, pidx) > 0 else { return false; }
     let callee = st.plans[pidx];
     // The result widened to the binding's type (`let x: u64 = f(r)` with f
     // returning u32): bound to a temporary, then cast, as write_inline_expr
@@ -379,6 +372,7 @@ fn write_mut_ref_rebind_call(
         acur = db.nodes[acur].next;
     }
     write_default_args(db, st, node_id, pidx, call_args);
+    write_global_args(db, st, node_id, pidx, call_args);
     var rt_buf:  u8[>..]  = [];
     var rt_offs: i32[>..] = [];
     var rt_lens: i32[>..] = [];
@@ -406,6 +400,10 @@ fn write_mut_ref_rebind_call(
     out.append("\n");
     for i in mr_offs.len {
         let tmp = get_str_list(mr_buf[..], mr_offs[..], mr_lens[..], i);
+        if mr_nodes[i] < -1 {
+            write_global_back(db, st, mr_nodes[i], tmp, depth, out);
+            continue;
+        }
         let start = place_arg_start(pa_nodes[..], pa_starts[..], mr_nodes[i]);
         if start >= 0 {
             write_place_arg_back(db, ec, mr_nodes[i], iv_buf[..], iv_offs[..], iv_lens[..], start, tmp, depth, out);
@@ -931,7 +929,7 @@ fn write_index_assign_stmt(
         set_val.append(")");
     }
     if db.nodes[base].kind == AstKind.Ident && op == TOK_ASSIGN {
-        if is_global_var_sym(db, db.nodes[base].ref_sym) {
+        if is_unthreaded_global(db, st, db.nodes[base].ref_sym) {
             ec_set_err(ec, "global mutable state");
             return;
         }
@@ -1190,7 +1188,7 @@ fn write_place_assign_stmt(
     var kinds: u8[>..]  = [];
     var steps: i32[>..] = [];
     let root = assign_place_steps(db, node_id, kinds, steps);
-    guard root >= 0 && steps.len > 0 && !is_global_var_sym(db, db.nodes[root].ref_sym) else {
+    guard root >= 0 && steps.len > 0 && !is_unthreaded_global(db, st, db.nodes[root].ref_sym) else {
         ec_set_err(ec, "assignment target");
         return;
     }
@@ -1386,7 +1384,7 @@ fn write_assign_stmt(
     depth:   i32,
     out:     u8[>..]&,
 ) {
-    if is_global_var_sym(db, db.nodes[node_id].ref_sym) {
+    if is_unthreaded_global(db, st, db.nodes[node_id].ref_sym) {
         ec_set_err(ec, "global mutable state");
         return;
     }
@@ -2054,7 +2052,7 @@ fn write_buf_method_stmt(
         expr.append(av[..]);
         expr.append(")");
     }
-    if db.nodes[recv].kind == AstKind.Ident && !is_global_var_sym(db, db.nodes[recv].ref_sym) {
+    if db.nodes[recv].kind == AstKind.Ident && !is_unthreaded_global(db, st, db.nodes[recv].ref_sym) {
         write_indent(out, depth);
         write_lean_ident(out, text_of(db, db.nodes[recv].span));
         out.append(if is_mon { " := (← " } else { " := " });
@@ -2224,7 +2222,10 @@ fn write_call_stmt(
         ai = inc_i32(ai);
         child = db.nodes[child].next;
     }
-    if bname.len == 0 { write_default_args(db, st, node_id, pidx, call_args); }
+    if bname.len == 0 {
+        write_default_args(db, st, node_id, pidx, call_args);
+        write_global_args(db, st, node_id, pidx, call_args);
+    }
     write_indent(out, depth);
     out.append(if monadic { "let _ ← " } else { "let _ := " });
     if bname.len > 0 { out.append(bname); }
@@ -2814,7 +2815,7 @@ fn write_rec_while(
     var names: u8[..64][..32] = [];
     {
         var state: u8[..64][>..] = [];
-        guard loop_state_vars(db, st, ec.fn_node, loop_n, state) && state.len <= names.cap else { return false; }
+        guard loop_state_vars(db, st, ec.fn_node, ec.plan_idx, loop_n, state) && state.len <= names.cap else { return false; }
         for nm in state { names.push(nm); }
     }
     let body_n = db.nodes[db.nodes[loop_n].first].next;
@@ -3190,10 +3191,11 @@ fn write_pure_if_empty(out: u8[>..]&, start: i64, depth: i32) {
 }
 
 fn write_ret_tuple_type(
-    db:   const CompilerDb&,
-    st:   const AnalysisState&,
-    plan: const FnPlan,
-    out:  u8[>..]&,
+    db:       const CompilerDb&,
+    st:       const AnalysisState&,
+    plan:     const FnPlan,
+    plan_idx: i32,
+    out:      u8[>..]&,
 ) -> i32 {
     var total: i32 = 0;
     if !plan.ret_is_void {
@@ -3224,8 +3226,45 @@ fn write_ret_tuple_type(
         }
         child = db.nodes[child].next;
     }
+    for g in st.gvars.len {
+        if plan_writes_global(st, plan_idx, g as i32) {
+            if total > 0 { out.append(" × "); }
+            write_global_lean_type(db, st, g as i32, out);
+            total = inc_i32(total);
+        }
+    }
     if total == 0 { out.append("Unit"); }
     return total;
+}
+
+// A global's type in Lean: its written type, else its initializer's
+// (write_untyped_const_type), as var_global_ty takes it.
+fn write_global_lean_type(db: const CompilerDb&, st: const AnalysisState&, g: i32, out: u8[>..]&) {
+    let sym = st.gvars[g].sym;
+    let tsp = db.symbols[sym].type_span;
+    let raw = trim_ascii_ws(text_of(db, tsp));
+    if raw.len > 0 {
+        write_lean_type_sym(db, st, tsp.file_id, raw, out);
+        return;
+    }
+    let decl = db.symbols[sym].decl_node;
+    let _ = write_untyped_const_type(db, st, sym, db.nodes[decl].first, out);
+}
+
+// The globals a function takes after its parameters (plan_globals), each
+// `(name : T)`; one it writes it gives back as it gives back a mutable
+// reference parameter (ec_push_mr).
+fn write_global_params(db: const CompilerDb&, st: const AnalysisState&, plan_idx: i32, ec: EmitCtx&, out: u8[>..]&) {
+    for g in st.gvars.len {
+        guard plan_uses_global(st, plan_idx, g as i32) else { continue; }
+        let leaf = global_leaf(db, st.gvars[g].sym);
+        out.append(" (");
+        write_lean_ident(out, leaf);
+        out.append(" : ");
+        write_global_lean_type(db, st, g as i32, out);
+        out.append(")");
+        if plan_writes_global(st, plan_idx, g as i32) { ec_push_mr(ec, leaf); }
+    }
 }
 
 // Whether a function's last statement never reaches its end, for the
@@ -3380,7 +3419,7 @@ fn write_extern_decl(db: const CompilerDb&, st: const AnalysisState&, plan: cons
         child = db.nodes[child].next;
     }
     var ret: u8[>..] = [];
-    let total = write_ret_tuple_type(db, st, plan, ret);
+    let total = write_ret_tuple_type(db, st, plan, -1, ret);
     let is_pure = is_pure_extern_fn(db, plan.fn_node);
     let paren = !is_pure && (total > 1 || slice_find(ret[..], " ") >= 0);
     sig.append(if is_pure { "" } else if paren { "IO (" } else { "IO " });
@@ -3531,10 +3570,11 @@ fn write_fn_def(
         }
         child = db.nodes[child].next;
     }
+    write_global_params(db, st, plan_idx, ec, out);
     out.append(" : ");
-    let total_outs = add_i32(plan.ret_count, plan.mut_ref_count);
+    let total_outs = add_i32(plan.ret_count, plan_out_count(st, plan_idx));
     var ret_buf: u8[>..] = [];
-    write_ret_tuple_type(db, st, plan, ret_buf);
+    write_ret_tuple_type(db, st, plan, plan_idx, ret_buf);
     ec.ret_ty.append(ret_buf[..]);
     let mr_n = ec_mr_count(ec);
     if use_io {
@@ -4380,6 +4420,76 @@ fn declares_pure_extern(db: const CompilerDb&, st: const AnalysisState&) -> bool
     return false;
 }
 
+// `def main : IO Unit` outside the module's namespace, for `lean --run`:
+// the module's `main`, given the globals it takes at their initial values
+// (goose_spec.md §11.1: the program starts them so).
+fn write_main_wrapper(db: const CompilerDb&, st: const AnalysisState&, io_main: i32, ns: const u8[:], out: u8[>..]&) {
+    out.append("\ndef main : IO Unit := ");
+    guard plan_global_count(st, io_main) > 0 else {
+        out.append(ns);
+        out.append(".main\n");
+        return;
+    }
+    out.append("do\n  let _ ← ");
+    out.append(ns);
+    out.append(".main");
+    for g in st.gvars.len {
+        guard plan_uses_global(st, io_main, g as i32) else { continue; }
+        out.append(" ");
+        out.append(ns);
+        out.append(".");
+        out.append(global_leaf(db, st.gvars[g].sym));
+        out.append("'init");
+    }
+    out.append("\n  pure ()\n");
+}
+
+// The globals the module declares the initial value of (`def
+// counter'init : Int64 := 0`, write_global_init_decl): those hiss threads
+// that a function written takes, and, but under --fn, those a file
+// translated declares, so that the module mirrors the file.
+fn module_globals(db: const CompilerDb&, st: const AnalysisState&, out: i32[>..]&) {
+    for g in st.gvars.len {
+        guard gvar_threaded(st, g as i32) else { continue; }
+        let fid = db.symbols[st.gvars[g].sym].span.file_id;
+        var used = !st.fn_filtered && fid >= 0 && fid < db.files.len && db.files[fid].is_target;
+        for ti in st.topo.len {
+            if plan_uses_global(st, st.topo[ti], g as i32) { used = true; }
+        }
+        if used { out.push(g as i32); }
+    }
+}
+
+// What the initial values of `globals` name, declared before them: types
+// and constants.
+fn declare_global_init_deps(db: const CompilerDb&, st: const AnalysisState&, globals: const i32[:], all_ty: i32[>..]&, all_cst: i32[>..]&) {
+    for g in globals {
+        let sym = st.gvars[g].sym;
+        let tsp = db.symbols[sym].type_span;
+        collect_type_deps_from_str(db, text_of(db, tsp), tsp.file_id, all_ty, 0);
+        let td = var_global_ty(db, sym);
+        if (td.kind == TyKind.Struct || td.kind == TyKind.Enum) && td.sym_id >= 0 { collect_type_deps_from_sym(db, td.sym_id, all_ty, 0); }
+        let rhs = db.nodes[db.symbols[sym].decl_node].first;
+        collect_node_deps(db, rhs, all_ty, all_cst);
+        declare_named_consts(db, rhs, all_ty, all_cst, 0);
+    }
+}
+
+// `def counter'init : T := v`: the value a global starts at, its
+// initializer's or, without one, its type's default (goose_spec.md §11.1).
+// The prime keeps the name from every Goose name.
+fn write_global_init_decl(db: const CompilerDb&, st: const AnalysisState&, g: i32, out: u8[>..]&) {
+    let sym = st.gvars[g].sym;
+    out.append("def ");
+    out.append(global_leaf(db, sym));
+    out.append("'init : ");
+    write_global_lean_type(db, st, g, out);
+    out.append(" := ");
+    let rhs = db.nodes[db.symbols[sym].decl_node].first;
+    if rhs >= 0 { write_inline_expr(db, st, rhs, out, false); } else { out.append("default"); }
+    out.append("\n\n");
+}
+
 fn fn_is_io_entry_main(db: const CompilerDb&, st: const AnalysisState&, plan: const FnPlan) -> bool {
     guard st.allow_io && plan.ret_is_void && plan.mut_ref_count == 0 && !plan.mangle_arity && !plan.mangle_types else {
         return false;
@@ -4557,6 +4667,9 @@ fn emit_lean_module(
     gather_all_deps(db, st, all_ty, all_cst);
     if !st.fn_filtered { declare_target_decls(db, all_ty, all_cst); }
     declare_default_consts(db, all_ty, all_cst);
+    var globals: i32[>..] = [];
+    module_globals(db, st, globals);
+    declare_global_init_deps(db, st, globals[..], all_ty, all_cst);
     sort_consts_by_deps(db, all_cst);
     // What the module declares is what every use consults, so that a name
     // mangled for a namespace collision (sym_has_emitted_ns_collision) is
@@ -4579,6 +4692,7 @@ fn emit_lean_module(
         let c = all_cst[ci];
         if const_is_late(db, c) && !const_is_deferred(db, c) && !write_const_decl(db, st, all_cst[..], c, out) { any_skipped = true; }
     }
+    for g in globals { write_global_init_decl(db, st, g, out); }
     // The constants whose initializers call functions come each right
     // after the last function it needs (write_ready_consts).
     var written:    u8[>..] = [];
@@ -4588,11 +4702,18 @@ fn emit_lean_module(
     var fn_buf:  u8[>..] = [];
     var err_buf: u8[>..] = [];
     var has_io_main = false;
+    var io_main: i32 = -1;
     for ti in st.topo.len {
         let p = st.plans[st.topo[ti]];
         if p.cycle >= 0 {
             if cycle_ends_at(st, st.topo[ti]) {
                 if !write_cycle_defs(db, st, p.cycle, out, diags, has_io_main) { any_skipped = true; }
+                // main in the cycle: the wrapper passes it its globals too.
+                for ci in st.plans.len {
+                    if st.plans[ci].cycle == p.cycle && plan_is_written(st, ci as i32) && fn_is_io_entry_main(db, st, st.plans[ci]) {
+                        io_main = ci as i32;
+                    }
+                }
                 mark_cycle_written(st, p.cycle, written);
                 if write_ready_consts(db, st, all_cst[..], written[..], const_done, out) { any_skipped = true; }
             }
@@ -4603,7 +4724,10 @@ fn emit_lean_module(
         if write_fn_def(db, st, p, st.topo[ti], fn_buf, err_buf) {
             out.append(fn_buf[..]);
             out.append("\n");
-            if fn_is_io_entry_main(db, st, p) { has_io_main = true; }
+            if fn_is_io_entry_main(db, st, p) {
+                has_io_main = true;
+                io_main = st.topo[ti];
+            }
             written[st.topo[ti]] = 1;
             if write_ready_consts(db, st, all_cst[..], written[..], const_done, out) { any_skipped = true; }
         } else {
@@ -4620,11 +4744,7 @@ fn emit_lean_module(
     out.append("end ");
     out.append(ns_buf[..]);
     out.append("\n");
-    if has_io_main && ns_buf.len > 0 {
-        out.append("\ndef main : IO Unit := ");
-        out.append(ns_buf[..]);
-        out.append(".main\n");
-    }
+    if has_io_main && io_main >= 0 && ns_buf.len > 0 { write_main_wrapper(db, st, io_main, ns_buf[..], out); }
     if nc_section { out.append("end\n"); }
     return !any_skipped;
 }

@@ -30,7 +30,7 @@
 // CHECK: slice_alias_compound_skip_ok
 // CHECK: growable_rhs_skip_ok
 // CHECK: growable_compound_skip_ok
-// CHECK: global_path_skip_ok
+// CHECK: global_path_ok
 // CHECK: value_param_path_skip_ok
 // CHECK: field_slice_path_skip_ok
 // CHECK: nested_array_skip_ok
@@ -189,8 +189,8 @@ fn main() {
     );
 
     // Skipped: a write through a reference or slice binding, an array a
-    // growing right-hand side writes, a global, a parameter taken by value,
-    // a slice held in a local's field, an array of arrays.
+    // growing right-hand side writes, a parameter taken by value, a slice
+    // held in a local's field, an array of arrays.
     src.clear(); src.append(outer); src.append("fn f(b: Outer&) { let r = &b; r.inn.v = 1; }");
     check_skip(src[..], "-- hiss: skipped f: unsupported write through reference binding r", "write through reference binding r", "ref_binding_path_skip_ok");
     check_skip("fn f(dst: u8[:]) { let s = dst[0..1]; s[0] += 1; }", "-- hiss: skipped f: unsupported field or index assignment", "field or index assignment", "slice_alias_compound_skip_ok");
@@ -206,8 +206,9 @@ fn main() {
         "view of an array before an operand that writes it: xs",
         "growable_compound_skip_ok",
     );
+    // A global hiss threads is a variable of the function (tests/lean/global_state.goose).
     src.clear(); src.append(outer); src.append("var g: Outer = Outer { inn: Inner { v: 0 } }; fn f() { g.inn.v = 1; }");
-    check_skip(src[..], "-- hiss: skipped f: unsupported assignment to global mutable variable g", "assignment to global mutable variable g", "global_path_skip_ok");
+    check_emit(src[..], "  let mut g := g\n  g := { g with inn := { g.inn with v := 1 } }\n  return g", "global_path_ok", rel);
     src.clear(); src.append(outer); src.append("fn f(o: Outer) { o.inn.v = 1; }");
     check_skip(src[..], "-- hiss: skipped f: unsupported field or index assignment", "field or index assignment", "value_param_path_skip_ok");
     src.clear(); src.append(node); src.append("struct H { s: N[:], n: i64, } fn f(xs: N[:]) -> i64 { var h = H { s: xs, n: 0 }; h.s[0].p = 1; return xs[0].p; }");

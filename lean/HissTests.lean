@@ -73,3 +73,5 @@ import HissTests.Gen.CallConstants
 import HissTests.CallConstantsProps
 import HissTests.Gen.BlockArguments
 import HissTests.BlockArgumentsProps
+import HissTests.Gen.GlobalState
+import HissTests.GlobalStateProps
