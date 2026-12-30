@@ -364,6 +364,19 @@ def View.sub {α : Type} (v : View) (a : Array α) (lo hi : Int64) : Res View :=
   else
     .error .outOfBounds
 
+/-- A slice `a[lo..hi]` given to a mutable slice parameter, written back
+(`docs/goose_spec.md` §3.10, §7.2): the callee's array `v` put into `a` at the
+bounds the slice was taken at. A slice views its array, so the callee's writes
+land there; it cannot change the slice's length, so `v` has `hi - lo`
+elements. `.error .outOfBounds` for another length, or for bounds `Hiss.slice`
+refuses. `a` keeps its length (`size_of_putRange`), and putting back the slice
+taken leaves it as it was (`putRange_slice`). -/
+def putRange {α : Type} (a : Array α) (lo hi : Int64) (v : Array α) : Res (Array α) :=
+  if 0 ≤ lo.toInt ∧ lo.toInt ≤ hi.toInt ∧ hi.toInt.toNat ≤ a.size ∧ v.size = hi.toInt.toNat - lo.toInt.toNat then
+    .ok (a.extract 0 lo.toInt.toNat ++ v ++ a.extract hi.toInt.toNat a.size)
+  else
+    .error .outOfBounds
+
 /-- Minimum of two Goose integers (Goose `std::min`). -/
 def min {α : Type} [LT α] [DecidableLT α] (a b : α) : α :=
   if b < a then b else a
@@ -1865,6 +1878,48 @@ theorem View.sub_of {α : Type} (v : View) (a : Array α) (lo hi : Int64)
         rfl
     · rw [dif_neg h1]
       rfl
+
+theorem putRange_of_bounds {α : Type} (a : Array α) (lo hi : Int64) (v : Array α)
+    (h1 : 0 ≤ lo.toInt) (h2 : lo.toInt ≤ hi.toInt) (h3 : hi.toInt.toNat ≤ a.size)
+    (h4 : v.size = hi.toInt.toNat - lo.toInt.toNat) :
+    Hiss.putRange a lo hi v = .ok (a.extract 0 lo.toInt.toNat ++ v ++ a.extract hi.toInt.toNat a.size) := by
+  unfold Hiss.putRange
+  rw [ite_eq_left_iff.mpr (fun hn => absurd ⟨h1, h2, h3, h4⟩ hn)]
+
+/-- A slice written back keeps its array's length (`docs/goose_spec.md` §3.10). -/
+theorem size_of_putRange {α : Type} {a a' : Array α} {lo hi : Int64} {v : Array α}
+    (h : Hiss.putRange a lo hi v = .ok a') : a'.size = a.size := by
+  unfold Hiss.putRange at h
+  split at h
+  · rename_i hc
+    cases h
+    obtain ⟨h1, h2, h3, h4⟩ := hc
+    simp only [Array.size_append, Array.size_extract, h4]
+    omega
+  · cases h
+
+/-- Writing back the slice taken, unchanged, leaves the array as it was
+(`docs/goose_spec.md` §3.10). -/
+theorem putRange_slice {α : Type} {a s : Array α} {lo hi : Int64}
+    (h : Hiss.slice a lo hi = .ok s) : Hiss.putRange a lo hi s = .ok a := by
+  unfold Hiss.slice at h
+  split at h
+  · rename_i h1
+    split at h
+    · rename_i h2
+      split at h
+      · rename_i h3
+        cases h
+        have h4 : (a.extract lo.toInt.toNat hi.toInt.toNat).size = hi.toInt.toNat - lo.toInt.toNat := by
+          rw [Array.size_extract]; omega
+        rw [putRange_of_bounds a lo hi _ h1 h2 h3 h4]
+        have hl : lo.toInt.toNat ≤ hi.toInt.toNat := by omega
+        rw [Array.extract_append_extract, Nat.zero_min, Nat.max_eq_right hl,
+          Array.extract_append_extract, Nat.zero_min, Nat.max_eq_right h3]
+        simp
+      · cases h
+    · cases h
+  · cases h
 
 @[simp] theorem resizeShrink_neg {α : Type} (a : Array α) (n : Int64) (h : n.toInt < 0) :
     Hiss.resizeShrink a n = .error .outOfBounds := by
