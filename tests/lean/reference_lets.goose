@@ -24,6 +24,21 @@
 // CHECK: choice_ref_write_skip_ok
 // CHECK: param_ref_write_skip_ok
 // CHECK: nonfixed_write_after_skip_ok
+// CHECK: var_ref_param_skip_ok
+// CHECK: var_ref_compound_skip_ok
+// CHECK: var_ref_incr_skip_ok
+// CHECK: var_ref_field_skip_ok
+// CHECK: var_ref_elem_skip_ok
+// CHECK: var_ref_let_local_skip_ok
+// CHECK: let_global_ref_skip_ok
+// CHECK: let_global_field_skip_ok
+// CHECK: let_global_elem_skip_ok
+// CHECK: let_global_arg_skip_ok
+// CHECK: let_global_for_ref_skip_ok
+// CHECK: let_global_chain_skip_ok
+// CHECK: let_global_init_skip_ok
+// CHECK: let_global_global_ref_skip_ok
+// CHECK: let_global_read_only_ok
 
 import std;
 import hiss from "../..";
@@ -200,5 +215,100 @@ fn main() {
         "-- hiss: skipped f: unsupported write to the referent of reference binding w",
         "write to the referent of reference binding w",
         "nonfixed_write_after_skip_ok",
+    );
+    // A `var` reference: `=` writes through it, `.=` alone rebinds it.
+    check_skip(
+        "fn f(n: i64) -> i64 { var r: i64& = n; r = 1; return n; }",
+        "-- hiss: skipped f: unsupported write through reference binding r",
+        "write through reference binding r",
+        "var_ref_param_skip_ok",
+    );
+    check_skip(
+        "fn f(n: i64) -> i64 { var r: i64& = n; r += 3; return n; }",
+        "-- hiss: skipped f: unsupported write through reference binding r",
+        "write through reference binding r",
+        "var_ref_compound_skip_ok",
+    );
+    check_skip(
+        "fn f(n: i64) -> i64 { var r: i64& = n; r++; return n; }",
+        "-- hiss: skipped f: unsupported write through reference binding r",
+        "write through reference binding r",
+        "var_ref_incr_skip_ok",
+    );
+    check_skip(
+        "struct P { x: i64, y: i64 } fn f(var p: P) -> i64 { var r: P& = p; r.x = 9; return p.x; }",
+        "-- hiss: skipped f: unsupported write through reference binding r",
+        "write through reference binding r",
+        "var_ref_field_skip_ok",
+    );
+    check_skip(
+        "fn f(var xs: i64[3]) -> i64 { var r: i64[3]& = xs; r[0] = 9; return xs[0]; }",
+        "-- hiss: skipped f: unsupported write through reference binding r",
+        "write through reference binding r",
+        "var_ref_elem_skip_ok",
+    );
+    // A `let` forbids only assigning it whole (goose_spec.md §4.4, §9.5).
+    check_skip(
+        "fn f() -> i64 { let c = 1; var r: i64& = c; r = 4; return c; }",
+        "-- hiss: skipped f: unsupported write through reference binding r",
+        "write through reference binding r",
+        "var_ref_let_local_skip_ok",
+    );
+    // A `let` global the program writes is no constant: its readers are skipped.
+    check_skip(
+        "let g = 5; fn set() -> i64 { var r: i64& = g; r = 6; return 0; } fn get() -> i64 { return g; }",
+        "-- hiss: skipped get: unsupported let global the program writes: g",
+        "let global the program writes: g",
+        "let_global_ref_skip_ok",
+    );
+    check_skip(
+        "struct P { x: i64, y: i64 } let gp = P { x: 1, y: 2 }; fn set() { gp.x = 5; } fn get() -> i64 { return gp.x; }",
+        "-- hiss: skipped get: unsupported let global the program writes: gp",
+        "let global the program writes: gp",
+        "let_global_field_skip_ok",
+    );
+    check_skip(
+        "let ga: i64[3] = [1, 2, 3]; fn set() { ga[0] = 7; } fn get() -> i64 { return ga[1]; }",
+        "-- hiss: skipped get: unsupported let global the program writes: ga",
+        "let global the program writes: ga",
+        "let_global_elem_skip_ok",
+    );
+    check_skip(
+        "let g = 5; fn bump(x: i64&) { x += 1; } fn set() { bump(g); } fn get() -> i64 { return g; }",
+        "-- hiss: skipped get: unsupported let global the program writes: g",
+        "let global the program writes: g",
+        "let_global_arg_skip_ok",
+    );
+    check_skip(
+        "let ga: i64[3] = [1, 2, 3]; fn set() { for &x in ga { x = 0; } } fn get() -> i64 { return ga[0]; }",
+        "-- hiss: skipped get: unsupported let global the program writes: ga",
+        "let global the program writes: ga",
+        "let_global_for_ref_skip_ok",
+    );
+    check_skip(
+        "let g = 5; fn set() { var r: i64& = g; var s: i64& = r; s = 1; } fn get() -> i64 { return g; }",
+        "-- hiss: skipped get: unsupported let global the program writes: g",
+        "let global the program writes: g",
+        "let_global_chain_skip_ok",
+    );
+    // A global initialized from one is no constant either.
+    check_skip(
+        "let g = 5; let h = g; fn set() { var r: i64& = g; r = 6; } fn get() -> i64 { return h; }",
+        "-- hiss: skipped get: unsupported let global the program writes: h",
+        "let global the program writes: h",
+        "let_global_init_skip_ok",
+    );
+    // A global reference to one writes it.
+    check_skip(
+        "let g = 5; let gr: i64& = g; fn set() { gr = 6; } fn get() -> i64 { return g; }",
+        "-- hiss: skipped get: unsupported let global the program writes: g",
+        "let global the program writes: g",
+        "let_global_global_ref_skip_ok",
+    );
+    // Read through a `const` reference, or not at all: a constant still.
+    check_emit(
+        "let g = 5; fn peek() -> i64 { let r: const i64& = g; return r; } fn next_g() -> i64 { return g + 1; }",
+        "def next_g : Int64 := Id.run do\n  return g + 1",
+        "let_global_read_only_ok",
     );
 }

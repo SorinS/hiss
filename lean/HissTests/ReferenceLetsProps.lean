@@ -19,4 +19,7 @@ open HissTests.Gen.ReferenceLets
 #guard annotated_read == 6 && annotated_struct == 3 && written_before == 4
 #guard per_iteration == 6 && after_scope true == 8 && after_scope false == 7
 
+-- A `let` global nothing writes is a constant (goose run: `globals true false`).
+#guard under_limit 2 == true && under_limit 3 == false
+
 end HissTests.ReferenceLetsProps

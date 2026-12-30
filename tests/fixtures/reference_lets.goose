@@ -7,11 +7,15 @@
 // CHECK: lowered 5 8
 // CHECK: annotated 6 3 4 6 8 7
 // CHECK: written 5 7 2
+// CHECK: var 1 8 9
+// CHECK: globals true false 1 2 2
 
 // References bound to variables (goose_spec.md §3.8, §4.1): `let r = &c`,
 // `let r: const T& = c`. hiss writes such a binding as a copy, which means
 // what Goose means while nothing writes the storage it names; translated to
-// lean/HissTests/Gen/ReferenceLets.lean.
+// lean/HissTests/Gen/ReferenceLets.lean. A `let` forbids only assigning
+// the variable whole (§4.4, §9.5): a `let` global written through a
+// reference is no constant, and a function reading it is skipped.
 
 struct P { x: i64, y: i64 }
 
@@ -127,9 +131,46 @@ fn addr_write_after() -> i64 {
     return r;
 }
 
+// A `var` reference: `=` writes through it, as `.=` would rebind it.
+fn var_param(n: i64) -> i64 {
+    var r: i64& = n;
+    r = 1;
+    return n;
+}
+
+fn var_compound(n: i64) -> i64 {
+    var r: i64& = n;
+    r += 3;
+    return n;
+}
+
+fn var_field(var p: P) -> i64 {
+    var r: P& = p;
+    r.x = 9;
+    return p.x;
+}
+
+let limit = 3;
+let count = 0;
+
+// `limit` is never written: a constant.
+fn under_limit(n: i64) -> bool { return n < limit; }
+
+// Skipped: `count` is written through `r`, so it is no constant, and a
+// function reading it is skipped too.
+fn count_up() -> i64 {
+    var r: i64& = count;
+    r += 1;
+    return r;
+}
+
+fn read_count() -> i64 { return count; }
+
 fn main() {
     print("addr ", addr_read(), " ", addr_arg(), " ", addr_field(), " ", addr_elem(1), " ", addr_choice(true), " ", addr_choice(false));
     print("lowered ", addr_lowered(true, 1), " ", addr_lowered(false, 1));
     print("annotated ", annotated_read(), " ", annotated_struct(), " ", written_before(), " ", per_iteration(), " ", after_scope(true), " ", after_scope(false));
     print("written ", write_after(), " ", write_through(), " ", addr_write_after());
+    print("var ", var_param(5), " ", var_compound(5), " ", var_field(P { x: 1, y: 2 }));
+    print("globals ", under_limit(2), " ", under_limit(3), " ", count_up(), " ", count_up(), " ", read_count());
 }

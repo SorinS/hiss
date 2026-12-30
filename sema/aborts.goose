@@ -51,10 +51,11 @@ struct AnalysisState {
     used_consts:    i32[>..]&,
     sym_to_plan:    i32[>..]&,
     node_abort:     u8[>..]&,
-    debug_mode:     bool = false,
-    bounded_loops:  bool = false,
-    record_callees: bool = true,
-    allow_io:       bool = false,
+    debug_mode:     bool     = false,
+    bounded_loops:  bool     = false,
+    record_callees: bool     = true,
+    allow_io:       bool     = false,
+    written_lets:   i32[>..] = [],  // `let` globals the program writes (collect_written_lets)
 }
 
 fn is_scalar_ty_kind(k: TyKind) -> bool {
@@ -2017,6 +2018,10 @@ fn check_ident_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
             mark_skip(plan, "global mutable variable", sp);
             return false;
         }
+        if i32_in_slice(st.written_lets[..], sym) {
+            mark_skip_callee(plan, "let global the program writes: ", txt, sp);
+            return false;
+        }
         let td = const_sym_desc(db, sym);
         if !is_scalar_ty_kind(td.kind) && td.kind != TyKind.Void && !is_const_array_sym(db, sym) {
             mark_skip(plan, "non-scalar const", sp);
@@ -2786,6 +2791,260 @@ fn close_callee_closure(
     }
 }
 
+// `let` globals the program writes (goose_spec.md §4.4, §9.5, §11.1). A
+// `let` forbids only assigning the variable whole: a field or an element of
+// it can be assigned, a buffer method can grow it, and a reference or slice
+// of it is writable, bound to a variable (`var r: i64& = g; r = 6;`) or given
+// to a mutable parameter. hiss declares a `let` global as a constant, its
+// initializer's value, which a read after such a write contradicts; so a
+// function reading one is skipped (check_ident_constraint).
+
+// The `let` global `name` names in `file_id`, or -1.
+fn let_global_sym(db: const CompilerDb&, file_id: i32, name: const u8[:]) -> i32 {
+    guard name.len > 0 else { return -1; }
+    let sym = find_symbol_in_file(db, file_id, name);
+    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym else { return -1; }
+    let d = db.symbols[sym].decl_node;
+    guard d >= 0 && d < db.nodes.len && db.nodes[d].kind == AstKind.LetDecl else { return -1; }
+    return if db.nodes[d].op_tok == TOK_LET { sym } else { -1 };
+}
+
+// The variable a place, a reference to one or a slice of one starts at:
+// `x` of `x`, `x.f`, `x[i]`, `&x.f`, `x[a..b]`; -1 for anything else.
+recursive fn view_root(db: const CompilerDb&, node_id: i32) -> i32 {
+    guard node_id >= 0 && node_id < db.nodes.len else { return -1; }
+    let k = db.nodes[node_id].kind;
+    if (k == AstKind.UnaryExpr && db.nodes[node_id].op_tok == TOK_AMP) || k == AstKind.SliceExpr {
+        return view_root(db, db.nodes[node_id].first);
+    }
+    return place_root(db, node_id);
+}
+
+fn push_view_root(db: const CompilerDb&, node_id: i32, out: u8[..64][>..]&) {
+    let r = view_root(db, node_id);
+    if r >= 0 { push_unique_name64(out, trim_ascii_ws(text_of(db, db.nodes[r].span))); }
+}
+
+// The variables a call gives its mutable parameters (is_mut_ref_param), by
+// the callee's declaration; a callee hiss has no declaration of is taken to
+// write none.
+fn push_mut_arg_view_roots(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, out: u8[..64][>..]&) {
+    let pidx = find_plan_by_node(db, st, node_id);
+    guard pidx >= 0 && pidx < st.plans.len else { return; }
+    var p = db.nodes[st.plans[pidx].fn_node].first;
+    var a = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
+        if is_mut_ref_param_node(db, p) { push_view_root(db, a, out); }
+        p = db.nodes[p].next;
+        a = db.nodes[a].next;
+    }
+}
+
+// A `let` or `var` whose variable names storage rather than holding a copy
+// (goose_spec.md §3.8, §3.10, §4.1): a reference (`&x`, `.=`, a written
+// reference type that is not `const`, a variable-size place without a
+// written type) or a slice of a place.
+fn binding_names_storage(db: const CompilerDb&, node_id: i32) -> bool {
+    let rhs = db.nodes[node_id].first;
+    guard rhs >= 0 && rhs < db.nodes.len else { return false; }
+    if db.nodes[node_id].op_tok == TOK_REBIND { return true; }
+    let rk = db.nodes[rhs].kind;
+    if (rk == AstKind.UnaryExpr && db.nodes[rhs].op_tok == TOK_AMP) || rk == AstKind.SliceExpr { return true; }
+    let ann = trim_ascii_ws(text_of(db, db.nodes[node_id].aux_span));
+    if ann.len > 0 {
+        let td = parse_type_desc(db, ann, db.nodes[node_id].aux_span.file_id);
+        return !td.is_const && (td.is_ref || td.array_kind == ArrayKind.Slice);
+    }
+    let is_place = rk == AstKind.Ident || rk == AstKind.FieldExpr || rk == AstKind.IndexExpr;
+    return is_place && (node_is_nonfixed(db, rhs) || db.nodes[rhs].array_kind == ArrayKind.Slice);
+}
+
+// Records that `name` names the storage of `init`: the variable it starts
+// at, or each variable a construct choosing the place reads.
+fn push_binding_roots(
+    db:     const CompilerDb&,
+    name:   const u8[:],
+    init:   i32,
+    bnames: u8[..64][>..]&,
+    broots: u8[..64][>..]&,
+) {
+    guard name.len > 0 && init >= 0 && init < db.nodes.len else { return; }
+    var b: u8[..64] = [];
+    copy_bounded_str(b, name);
+    let r = view_root(db, init);
+    if r >= 0 {
+        var t: u8[..64] = [];
+        copy_bounded_str(t, trim_ascii_ws(text_of(db, db.nodes[r].span)));
+        bnames.push(b);
+        broots.push(t);
+        return;
+    }
+    var cur = init;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if db.nodes[cur].kind == AstKind.Ident {
+            var t: u8[..64] = [];
+            copy_bounded_str(t, trim_ascii_ws(text_of(db, db.nodes[cur].span)));
+            bnames.push(b);
+            broots.push(t);
+        }
+        cur = advance_preorder(db, init, cur);
+    }
+}
+
+// Whether a reference taken with `&` is kept beyond the expression reading
+// it: stored in a literal, an array, a result or another variable.
+fn amp_is_kept(db: const CompilerDb&, node_id: i32) -> bool {
+    let par = db.nodes[node_id].parent;
+    guard par >= 0 && par < db.nodes.len else { return false; }
+    let pk = db.nodes[par].kind;
+    if pk == AstKind.UfcsCallExpr { return is_buf_ufcs_name(trim_ascii_ws(text_of(db, db.nodes[par].span))); }
+    if pk == AstKind.LetDecl || pk == AstKind.CallExpr || pk == AstKind.BinaryExpr || pk == AstKind.UnaryExpr { return false; }
+    return pk != AstKind.CastExpr && pk != AstKind.IndexExpr && pk != AstKind.FieldExpr && pk != AstKind.SliceExpr;
+}
+
+// What one node writes, by variable name (an assignment's targets, a buffer
+// method's receiver, a mutable parameter's argument, a kept `&x`), and the
+// storage the variables it binds name (bnames[i] names broots[i]'s).
+fn note_node_writes(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    node_id: i32,
+    written: u8[..64][>..]&,
+    bnames:  u8[..64][>..]&,
+    broots:  u8[..64][>..]&,
+) {
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.AssignStmt {
+        let lhs = text_of(db, db.nodes[node_id].span);
+        if db.nodes[node_id].op_tok == TOK_REBIND {
+            let root, _, _ = next_assign_target(lhs, 0);
+            push_binding_roots(db, root, db.nodes[node_id].first, bnames, broots);
+            return;
+        }
+        var at: i64 = 0;
+        for step in inc_i64(lhs.len) {
+            guard at <= lhs.len else { break; }
+            let root, _, next = next_assign_target(lhs, at);
+            push_unique_name64(written, root);
+            at = next;
+        }
+        return;
+    }
+    if k == AstKind.UfcsCallExpr && is_buf_ufcs_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) {
+        push_view_root(db, db.nodes[node_id].first, written);
+    }
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr { push_mut_arg_view_roots(db, st, node_id, written); }
+    if k == AstKind.ForStmt {
+        push_binding_roots(db, for_ref_binder(db, node_id), db.nodes[node_id].first, bnames, broots);
+    }
+    if k == AstKind.LetDecl && binding_names_storage(db, node_id) {
+        let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+        if slice_find(name, ",") < 0 { push_binding_roots(db, name, db.nodes[node_id].first, bnames, broots); }
+    }
+    if k == AstKind.UnaryExpr && db.nodes[node_id].op_tok == TOK_AMP && amp_is_kept(db, node_id) {
+        push_view_root(db, node_id, written);
+    }
+}
+
+// The `let` globals a subtree writes, directly or through the variables
+// naming their storage that it writes (`var r: i64& = g; var s: i64& = r;
+// s = 1;` writes `g`). Variables are matched by name, a local of a global's
+// name counting as the global.
+fn note_written_lets_in(db: const CompilerDb&, st: AnalysisState&, root: i32) {
+    var written: u8[..64][>..] = [];
+    var bnames:  u8[..64][>..] = [];
+    var broots:  u8[..64][>..] = [];
+    var cur = root;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        note_node_writes(db, st, cur, written, bnames, broots);
+        cur = advance_preorder(db, root, cur);
+    }
+    for round in inc_i64(bnames.len) {
+        var added = false;
+        for i in bnames.len {
+            if str_in_list(written, bnames[i][..]) && !str_in_list(written, broots[i][..]) {
+                push_unique_name64(written, broots[i][..]);
+                added = true;
+            }
+        }
+        if !added { break; }
+    }
+    let fid = db.nodes[root].span.file_id;
+    for w in written {
+        push_unique_i32(st.written_lets, let_global_sym(db, fid, w[..]));
+    }
+}
+
+// Whether a global's initializer reads a `let` global the program writes.
+fn init_reads_written_let(db: const CompilerDb&, st: const AnalysisState&, init: i32) -> bool {
+    var cur = init;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if db.nodes[cur].kind == AstKind.Ident {
+            let sym = let_global_sym(db, db.nodes[cur].span.file_id, trim_ascii_ws(text_of(db, db.nodes[cur].span)));
+            if sym >= 0 && i32_in_slice(st.written_lets[..], sym) { return true; }
+        }
+        cur = advance_preorder(db, init, cur);
+    }
+    return false;
+}
+
+// Whether `let` global `s`'s value follows another written one's: its
+// initializer reads one, or, written itself, it names another's storage
+// (`let gr: i64& = g;`), and so writes it. Records the latter.
+fn let_follows_written(db: const CompilerDb&, st: AnalysisState&, s: i32) -> bool {
+    let d = db.symbols[s].decl_node;
+    if !i32_in_slice(st.written_lets[..], s) { return init_reads_written_let(db, st, db.nodes[d].first); }
+    guard binding_names_storage(db, d) else { return false; }
+    var bnames: u8[..64][>..] = [];
+    var broots: u8[..64][>..] = [];
+    push_binding_roots(db, "_", db.nodes[d].first, bnames, broots);
+    var added = false;
+    for r in broots {
+        let t = let_global_sym(db, db.nodes[d].span.file_id, r[..]);
+        if t >= 0 && !i32_in_slice(st.written_lets[..], t) {
+            st.written_lets.push(t);
+            added = true;
+        }
+    }
+    return added;
+}
+
+// Every `let` global some function or global initializer of the files read
+// writes, and those whose initializers read one: their values are not the
+// initializer's alone.
+fn collect_written_lets(db: const CompilerDb&, st: AnalysisState&) {
+    st.written_lets.clear();
+    for fi in db.files.len {
+        let mod_id = db.files[fi].root_node;
+        guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
+        var cur = db.nodes[mod_id].first;
+        for step in db.nodes.len {
+            guard cur >= 0 && cur < db.nodes.len else { break; }
+            let k = db.nodes[cur].kind;
+            if k == AstKind.FnDecl || k == AstKind.LetDecl { note_written_lets_in(db, st, cur); }
+            cur = db.nodes[cur].next;
+        }
+    }
+    for round in db.symbols.len {
+        var added = false;
+        for s in db.symbols.len {
+            let d = db.symbols[s].decl_node;
+            if db.symbols[s].kind != SymKind.ConstSym || d < 0 || d >= db.nodes.len || db.nodes[d].kind != AstKind.LetDecl { continue; }
+            if db.nodes[d].op_tok != TOK_LET { continue; }
+            let was = i32_in_slice(st.written_lets[..], s as i32);
+            if let_follows_written(db, st, s as i32) {
+                if !was { st.written_lets.push(s as i32); }
+                added = true;
+            }
+        }
+        if !added { break; }
+    }
+}
+
 fn analyze_functions_mono(
     db:             const CompilerDb&,
     st:             AnalysisState&,
@@ -2794,6 +3053,7 @@ fn analyze_functions_mono(
     mono_nodes:     const i32[:],
 ) {
     collect_target_fns(db, st, mono_nodes);
+    collect_written_lets(db, st);
     let has_filter = trim_ascii_ws(filter_csv).len > 0 && trim_ascii_ws(filter_csv) != "*";
     for i in st.plans.len {
         if i32_in_slice(mono_templates, st.plans[i].fn_node) {
