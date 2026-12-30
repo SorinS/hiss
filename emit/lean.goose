@@ -943,6 +943,406 @@ fn write_index_assign_stmt(
     emit_lvalue_node_set(db, st, ec, base, tmp[..], depth, out);
 }
 
+// Place assignments (goose_spec.md §2): a compound assignment to an
+// element (`a[i] ^= t`, `s.h[i]++`), or any assignment to a field of a
+// field or of an element (`s.a.b = v`, `xs[i].f += v`). Goose resolves the
+// place before the right-hand side runs, left to right, evaluating each
+// index once and checking it; a compound assignment reads the old value
+// then; the place is written last. hiss holds an index that reads through
+// `←`, or that a later index or the right-hand side writes, in a temporary,
+// so that each index is read once; checks an index before a later index or
+// a right-hand side that may abort otherwise than out of bounds (a compound
+// assignment reads each element on the way, and then the old value, which
+// checks them); and writes the new value back from the place up to its
+// variable, reading the arrays and structs on the way as the right-hand
+// side left them, so that what it wrote elsewhere in them stays.
+
+// The steps of a place after its variable, in order: a field (its
+// FieldExpr) or an element (its index), `is_index` telling which; returns
+// the variable's identifier, or -1 for a place rooted elsewhere.
+recursive fn collect_place_steps(db: const CompilerDb&, node_id: i32, is_index: bool[>..]&, steps: i32[>..]&) -> i32 {
+    guard node_id >= 0 && node_id < db.nodes.len else { return -1; }
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.Ident { return node_id; }
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr else { return -1; }
+    let base = db.nodes[node_id].first;
+    let root = collect_place_steps(db, base, is_index, steps);
+    is_index.push(k == AstKind.IndexExpr);
+    steps.push(if k == AstKind.IndexExpr && base >= 0 { db.nodes[base].next } else { node_id });
+    return root;
+}
+
+// The place of a compound element assignment or a path assignment
+// (collect_place_steps), the element's index its last step.
+fn assign_place_steps(db: const CompilerDb&, node_id: i32, is_index: bool[>..]&, steps: i32[>..]&) -> i32 {
+    guard (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 else {
+        return collect_place_steps(db, assign_path_place(db, node_id), is_index, steps);
+    }
+    let rhs = assign_rhs(db, node_id);
+    let base = if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first };
+    guard base >= 0 else { return -1; }
+    let root = collect_place_steps(db, base, is_index, steps);
+    is_index.push(true);
+    steps.push(db.nodes[base].next);
+    return root;
+}
+
+// Whether a later index of a place, or the right-hand side, writes what
+// the `k`-th step's index reads.
+fn place_index_written_later(db: const CompilerDb&, st: const AnalysisState&, is_index: const bool[:], steps: const i32[:], k: i64, rhs: i32) -> bool {
+    for m in steps.len {
+        if m > k && is_index[m] && operand_read_before_write(db, st, steps[k], steps[m], false) { return true; }
+    }
+    return rhs >= 0 && operand_read_before_write(db, st, steps[k], rhs, false);
+}
+
+// The new value of a compound assignment from its old value and its
+// right-hand side, as a field's compound assignment writes it (in a
+// temporary where it may abort: a checked operation under --mode debug, an
+// integer division).
+fn write_compound_value(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    ec:      EmitCtx&,
+    node_id: i32,
+    old:     const u8[:],
+    rv:      const u8[:],
+    depth:   i32,
+    out:     u8[>..]&,
+    nv:      u8[>..]&,
+) {
+    let bin_op = compound_to_bin_op(db.nodes[node_id].op_tok);
+    let ty = db.nodes[node_id].ty_kind;
+    let dbg_fn = if st.debug_mode && is_signed_ty(ty) { debug_bin_helper(bin_op) } else { "" };
+    if is_float_ty(ty) && (bin_op == TOK_DIV || bin_op == TOK_MOD) {
+        nv.append(float_or_int_div_fn(bin_op, true));
+        nv.append(old);
+        nv.append(if bin_op == TOK_DIV { " / (" } else { " (" });
+        nv.append(rv);
+        nv.append(")");
+        return;
+    }
+    if dbg_fn.len > 0 || bin_op == TOK_DIV || bin_op == TOK_MOD {
+        var tmp: u8[..64] = [];
+        write_tmp_name(ec, tmp);
+        write_indent(out, depth);
+        out.append("let ");
+        out.append(tmp[..]);
+        out.append(" ← ");
+        out.append(if dbg_fn.len > 0 { dbg_fn } else if bin_op == TOK_DIV { "Hiss.div" } else { "Hiss.emod" });
+        out.append(" ");
+        out.append(old);
+        out.append(" (");
+        out.append(rv);
+        out.append(")\n");
+        nv.append(tmp[..]);
+        return;
+    }
+    if bin_op == TOK_SHL || bin_op == TOK_SHR {
+        nv.append(if bin_op == TOK_SHL { "Hiss.shl " } else { "Hiss.shr " });
+        nv.append(old);
+        nv.append(" (");
+        nv.append(rv);
+        nv.append(")");
+        return;
+    }
+    nv.append(old);
+    if !write_lean_bin_op_checked(nv, bin_op) { ec_set_err(ec, "compound operator"); }
+    nv.append("(");
+    nv.append(rv);
+    nv.append(")");
+}
+
+// `let _hN ← e`, or `let _hN := e` for a term (`bind` false); `_hN` goes
+// to `tmp`.
+fn write_held(ec: EmitCtx&, e: const u8[:], bind: bool, depth: i32, out: u8[>..]&, tmp: u8[..64]&) {
+    write_tmp_name(ec, tmp);
+    write_indent(out, depth);
+    out.append("let ");
+    out.append(tmp[..]);
+    out.append(if bind { " ← " } else { " := " });
+    out.append(e);
+    out.append("\n");
+}
+
+// The value each step of a place applies to, as it is now: the variable,
+// a field of a value before it, an element read once (`let _hN ←
+// Hiss.get xs (i)`) for a step after it; appended to the `c_` list.
+fn write_place_containers(
+    db:       const CompilerDb&,
+    ec:       EmitCtx&,
+    root:     i32,
+    is_index: const bool[:],
+    steps:    const i32[:],
+    iv_buf:   const u8[:],
+    iv_offs:  const i32[:],
+    iv_lens:  const i32[:],
+    depth:    i32,
+    out:      u8[>..]&,
+    c_buf:    u8[>..]&,
+    c_offs:   i32[>..]&,
+    c_lens:   i32[>..]&,
+) {
+    var cur: u8[>..] = [];
+    write_lean_ident(cur, text_of(db, db.nodes[root].span));
+    for k in steps.len {
+        push_str_list(c_buf, c_offs, c_lens, cur[..]);
+        guard k < dec_i64(steps.len) else { break; }
+        if is_index[k] {
+            var get: u8[>..] = [];
+            get.append("Hiss.get ");
+            get.append(cur[..]);
+            get.append(" (");
+            get.append(get_str_list(iv_buf, iv_offs, iv_lens, k));
+            get.append(")");
+            var tmp: u8[..64] = [];
+            write_held(ec, get[..], true, depth, out, tmp);
+            cur.clear();
+            cur.append(tmp[..]);
+        } else {
+            cur.append(".");
+            write_lean_member_ident(cur, trim_ascii_ws(text_of(db, db.nodes[steps[k]].aux_span)));
+        }
+    }
+}
+
+// Writes `nv` into a place, from the place up to its variable, through the
+// values its steps apply to (write_place_containers): each element with
+// Hiss.set, each field with `{ s with f := v }`.
+fn write_place_back(
+    db:       const CompilerDb&,
+    ec:       EmitCtx&,
+    is_index: const bool[:],
+    steps:    const i32[:],
+    iv_buf:   const u8[:],
+    iv_offs:  const i32[:],
+    iv_lens:  const i32[:],
+    c_buf:    const u8[:],
+    c_offs:   const i32[:],
+    c_lens:   const i32[:],
+    nv:       const u8[:],
+    depth:    i32,
+    out:      u8[>..]&,
+) {
+    var val: u8[>..] = [];
+    val.append(nv);
+    for j in steps.len {
+        let k = sub_i64(dec_i64(steps.len), j);
+        let c = get_str_list(c_buf, c_offs, c_lens, k);
+        if is_index[k] {
+            var set: u8[>..] = [];
+            set.append("Hiss.set ");
+            set.append(c);
+            set.append(" (");
+            set.append(get_str_list(iv_buf, iv_offs, iv_lens, k));
+            set.append(") (");
+            set.append(val[..]);
+            set.append(")");
+            if k == 0 {
+                write_indent(out, depth);
+                out.append(c);
+                out.append(" := (← ");
+                out.append(set[..]);
+                out.append(")\n");
+                return;
+            }
+            var tmp: u8[..64] = [];
+            write_held(ec, set[..], true, depth, out, tmp);
+            val.clear();
+            val.append(tmp[..]);
+        } else {
+            var upd: u8[>..] = [];
+            upd.append("{ ");
+            upd.append(c);
+            upd.append(" with ");
+            write_lean_member_ident(upd, trim_ascii_ws(text_of(db, db.nodes[steps[k]].aux_span)));
+            upd.append(" := ");
+            upd.append(val[..]);
+            upd.append(" }");
+            val.clear();
+            val.append(upd[..]);
+        }
+    }
+    write_indent(out, depth);
+    out.append(get_str_list(c_buf, c_offs, c_lens, 0));
+    out.append(" := ");
+    out.append(val[..]);
+    out.append("\n");
+}
+
+// Whether a later index of a place (after the `k`-th step), or the
+// right-hand side, may abort otherwise than out of bounds.
+fn place_later_may_abort(db: const CompilerDb&, st: const AnalysisState&, is_index: const bool[:], steps: const i32[:], k: i64, rhs: i32) -> bool {
+    for m in steps.len {
+        if m > k && is_index[m] && subtree_may_abort_besides_bounds(db, st, steps[m]) { return true; }
+    }
+    return rhs >= 0 && subtree_may_abort_besides_bounds(db, st, rhs);
+}
+
+// Resolves a place before the right-hand side runs, as Goose does: left to
+// right, each index evaluated once (into the `iv_` list, an empty entry
+// for a field) and checked before anything after it that may abort
+// otherwise than out of bounds runs. A compound assignment reads each
+// element on the way as it reaches it, which checks its index, and puts
+// the value each step applies to in the `c_` list
+// (write_place_containers); `=` checks an index with Hiss.checkIndex where
+// needed, its arrays read in place (`(← Hiss.get xs (i)).f`).
+fn write_place_resolve(
+    db:       const CompilerDb&,
+    st:       const AnalysisState&,
+    ec:       EmitCtx&,
+    root:     i32,
+    is_index: const bool[:],
+    steps:    const i32[:],
+    rhs:      i32,
+    compound: bool,
+    depth:    i32,
+    out:      u8[>..]&,
+    iv_buf:   u8[>..]&,
+    iv_offs:  i32[>..]&,
+    iv_lens:  i32[>..]&,
+    c_buf:    u8[>..]&,
+    c_offs:   i32[>..]&,
+    c_lens:   i32[>..]&,
+) {
+    var cur: u8[>..] = [];
+    write_lean_ident(cur, text_of(db, db.nodes[root].span));
+    for k in steps.len {
+        if compound { push_str_list(c_buf, c_offs, c_lens, cur[..]); }
+        var iv: u8[>..] = [];
+        if !is_index[k] {
+            push_str_list(iv_buf, iv_offs, iv_lens, "");
+            cur.append(".");
+            write_lean_member_ident(cur, trim_ascii_ws(text_of(db, db.nodes[steps[k]].aux_span)));
+            continue;
+        }
+        emit_cond_val(db, st, ec, steps[k], depth, out, iv);
+        var tmp: u8[..64] = [];
+        if slice_find(iv[..], "←") >= 0 || place_index_written_later(db, st, is_index, steps, k, rhs) {
+            write_held(ec, iv[..], false, depth, out, tmp);
+            iv.clear();
+            iv.append(tmp[..]);
+        }
+        push_str_list(iv_buf, iv_offs, iv_lens, iv[..]);
+        var get: u8[>..] = [];
+        get.append("Hiss.get ");
+        get.append(cur[..]);
+        get.append(" (");
+        get.append(iv[..]);
+        get.append(")");
+        cur.clear();
+        if compound {
+            // The leaf's element is the old value, read after the loop.
+            guard k < dec_i64(steps.len) else { continue; }
+            write_held(ec, get[..], true, depth, out, tmp);
+            cur.append(tmp[..]);
+            continue;
+        }
+        if place_later_may_abort(db, st, is_index, steps, k, rhs) {
+            write_indent(out, depth);
+            out.append("Hiss.checkIndex");
+            out.append(get[8..]);
+            out.append("\n");
+        }
+        cur.append("(← ");
+        cur.append(get[..]);
+        cur.append(")");
+    }
+}
+
+// A compound assignment's old value, into `old`, read through the values
+// the place's steps apply to (`c`, the last one's): an element read as a
+// statement, which checks its index; a field of the variable itself held
+// where the right-hand side writes the variable (`held`).
+fn write_place_old(
+    db:    const CompilerDb&,
+    ec:    EmitCtx&,
+    leaf:  i32,
+    index: bool,
+    c:     const u8[:],
+    iv:    const u8[:],
+    held:  bool,
+    depth: i32,
+    out:   u8[>..]&,
+    old:   u8[>..]&,
+) {
+    var tmp: u8[..64] = [];
+    if index {
+        var get: u8[>..] = [];
+        get.append("Hiss.get ");
+        get.append(c);
+        get.append(" (");
+        get.append(iv);
+        get.append(")");
+        write_held(ec, get[..], true, depth, out, tmp);
+        old.append(tmp[..]);
+        return;
+    }
+    old.append(c);
+    old.append(".");
+    write_lean_member_ident(old, trim_ascii_ws(text_of(db, db.nodes[leaf].aux_span)));
+    // An element read is a temporary already, which nothing writes.
+    guard held && !is_tmp_val(place_root_text(c)) else { return; }
+    write_held(ec, old[..], false, depth, out, tmp);
+    old.clear();
+    old.append(tmp[..]);
+}
+
+fn write_place_assign_stmt(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    ec:      EmitCtx&,
+    node_id: i32,
+    depth:   i32,
+    out:     u8[>..]&,
+) {
+    let op = db.nodes[node_id].op_tok;
+    let rhs = assign_rhs(db, node_id);
+    var is_index: bool[>..] = [];
+    var steps:    i32[>..]  = [];
+    let root = assign_place_steps(db, node_id, is_index, steps);
+    guard root >= 0 && steps.len > 0 && !is_global_var_sym(db, db.nodes[root].ref_sym) else {
+        ec_set_err(ec, "assignment target");
+        return;
+    }
+    let compound = op != TOK_ASSIGN;
+    var iv_buf:  u8[>..]  = [];
+    var iv_offs: i32[>..] = [];
+    var iv_lens: i32[>..] = [];
+    var c_buf:   u8[>..]  = [];
+    var c_offs:  i32[>..] = [];
+    var c_lens:  i32[>..] = [];
+    write_place_resolve(db, st, ec, root, is_index[..], steps[..], rhs, compound, depth, out, iv_buf, iv_offs, iv_lens, c_buf, c_offs, c_lens);
+    let last = dec_i64(steps.len);
+    let rhs_writes_root = rhs >= 0 && operand_writes_name(db, st, rhs, trim_ascii_ws(text_of(db, db.nodes[root].span)));
+    // A compound assignment's old value, read before the right-hand side:
+    // reading it checks the last index.
+    var old: u8[>..] = [];
+    if compound {
+        let c = get_str_list(c_buf[..], c_offs[..], c_lens[..], last);
+        let iv = get_str_list(iv_buf[..], iv_offs[..], iv_lens[..], last);
+        write_place_old(db, ec, steps[last], is_index[last], c, iv, rhs_writes_root, depth, out, old);
+    }
+    var rv: u8[>..] = [];
+    if rhs >= 0 { emit_cond_val(db, st, ec, rhs, depth, out, rv); } else { rv.append("1"); }
+    var nv: u8[>..] = [];
+    if compound {
+        write_compound_value(db, st, ec, node_id, old[..], rv[..], depth, out, nv);
+    } else if assign_fit_cap(db, node_id) >= 0 {
+        write_fit_check(nv, rv[..], assign_fit_cap(db, node_id));
+    } else {
+        nv.append(rv[..]);
+    }
+    // The values the steps apply to, as the right-hand side left them.
+    if !compound || rhs_writes_root {
+        c_buf.clear();
+        c_offs.clear();
+        c_lens.clear();
+        write_place_containers(db, ec, root, is_index[..], steps[..], iv_buf[..], iv_offs[..], iv_lens[..], depth, out, c_buf, c_offs, c_lens);
+    }
+    write_place_back(db, ec, is_index[..], steps[..], iv_buf[..], iv_offs[..], iv_lens[..], c_buf[..], c_offs[..], c_lens[..], nv[..], depth, out);
+}
+
 fn write_multi_assign_stmt(
     lhs:   const u8[:],
     rv:    const u8[:],
@@ -1108,8 +1508,12 @@ fn write_assign_stmt(
         write_view_binding(db, st, ec, node_id, lhs, false, depth, out);
         return;
     }
-    if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 {
+    if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 && op == TOK_ASSIGN {
         write_index_assign_stmt(db, st, ec, node_id, depth, out);
+        return;
+    }
+    if (db.nodes[node_id].flags & (ASSIGN_FLAG_INDEX | ASSIGN_FLAG_PATH)) != 0 {
+        write_place_assign_stmt(db, st, ec, node_id, depth, out);
         return;
     }
     if (db.nodes[node_id].flags & ASSIGN_FLAG_FIELD) != 0 {

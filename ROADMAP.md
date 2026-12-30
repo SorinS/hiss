@@ -77,6 +77,9 @@
   - `goose-wing/http/headers/chunked_fsm.goose`: 13 → 31/34
   - `goose-wing/http3/qpack_codec.goose`: 9 → 17/20
   - `goose-icu/kernel/utf8.goose`: 16/16
+- [x] Place assignments: compound element assignments (`a[i] ^= t`,
+  `s.h[i]++`) and fields of fields and of elements (`s.a.b = v`,
+  `xs[i].f += v`), each index evaluated once and checked in Goose's order.
 - [ ] General variable/bounded array capacity types (`T[k]`, `T[]`, `T[>..<]`)
   enforced in Lean types, and sub-slice alias write-backs (`stdlib/base64.goose`).
 - [ ] Bounds-check facts from `goose --export-facts` emitted as Lean proof
