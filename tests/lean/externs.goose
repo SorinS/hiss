@@ -196,10 +196,12 @@ fn pure_cases() {
         "pure_result_types_ok",
         false,
     );
-    // Lean has no `noncomputable partial def`; the section marks one.
+    // Lean has no `noncomputable partial def`; the section marks one, and a
+    // recursion with a decreasing argument, a `def` with `termination_by`
+    // (terminating loops), likewise.
     expect_emit(
         "extern pure fn rotl64(x: u64, n: i64) -> u64;\nrecursive fn spin(n: i64, x: u64) -> u64 { if n <= 0 { return rotl64(x, 1); } return spin(n - 1, x); }\n",
-        ["noncomputable section\n", "partial def spin (n : Int64) (x : UInt64) : UInt64 := Id.run do\n"],
+        ["noncomputable section\n", "def spin (n : Int64) (x : UInt64) : UInt64 := Id.run do\n", "termination_by Hiss.trips 0 n\n"],
         "pure_recursive_caller_ok",
         false,
     );
