@@ -18,6 +18,7 @@ semantics (`docs/goose_spec.md` §6.2, §6.3, §10.4) are default, with opt-in
 | `sema/aborts.goose` | Validator, `--fn` closure, cycle check, may-abort fixpoint, topo sort |
 | `sema/terminates.goose` | Counted `while` loops and decreasing recursion written to terminate (`Hiss.trips`, `termination_by`) |
 | `sema/generics.goose` | Type arguments of generic calls that write none, inferred as goose does (§7.1, §7.7), or why not |
+| `sema/blocks.goose` | Block arguments and named function values (§7.6): a block's parameters and captured variables, `F(...)` calls, or why not |
 | `emit/lean_fmt.goose` | Types, operators, debug helpers, literals, `«keyword»` mangling, namespaces |
 | `emit/lean_ctrl.goose` | Inline expression emitter and monadic short-circuit/conditional lowering |
 | `emit/lean.goose` | Deterministic Lean 4 module emitter (`inductive`, `structure`, `def`, `for`, `match`, mut-refs) |
