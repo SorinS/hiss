@@ -295,10 +295,11 @@ fn main() {
         "constant U: initializer: value of a type hiss does not translate: Tagged.Flag (in u)",
         "const_variant_skip_ok",
     );
+    // A global hiss does not thread (tests/lean/global_state.goose) says why.
     check_skip(
-        "var counter = 0; fn r() -> i64 { return counter; }",
-        "-- hiss: skipped r: unsupported global mutable variable counter (",
-        "hiss: unsupported global mutable variable counter (in r)",
+        "fn seed() -> i64 { return 3; } var counter = seed(); fn r() -> i64 { return counter; }",
+        "-- hiss: skipped r: unsupported global mutable variable counter: initializer: call to seed (",
+        "hiss: unsupported global mutable variable counter: initializer: call to seed (in r)",
         "global_read_skip_ok",
     );
     // Every declaration left out is reported, after the functions, with the keyword declaring it.
@@ -339,9 +340,9 @@ fn main() {
         "decl_let_reported_ok",
     );
     check_skip(
-        "var counter = 0; fn f() -> i64 { return 1; }",
-        "-- hiss: skipped var counter: unsupported global mutable variable (inline.goose:1:5)",
-        "inline.goose:1:5: hiss: unsupported global mutable variable (in var counter)",
+        "var counter: i64[2] = [0, 0]; fn f() -> i64 { return 1; }",
+        "-- hiss: skipped var counter: unsupported global mutable variable: of a type that holds an array, a slice or a reference, or that hiss does not translate: i64[2] (inline.goose:1:5)",
+        "inline.goose:1:5: hiss: unsupported global mutable variable: of a type that holds an array, a slice or a reference, or that hiss does not translate: i64[2] (in var counter)",
         "decl_global_reported_ok",
     );
     // A function of an extern block is an extern fn as one declared alone, and its callers say so.
@@ -358,11 +359,11 @@ fn main() {
     var report:  u8[>..] = [];
     var summary: u8[>..] = [];
     let r = check_file(probe, report, summary);
-    let lines: const u8[:][4] = [
-        "ok (pure) uses_origin\nskip bump: ",
+    // `counter` is threaded through bump (tests/lean/global_state.goose).
+    let lines: const u8[:][3] = [
+        "ok (pure) uses_origin\nok (pure) bump\nok (pure) meters\n",
         "ok (pure) meters\nok (pure) pick\nok (pure) ok\nskip main: unsupported io builtin (use --io) print (",
         "report_drops_check.goose:17:13)\nskip struct Opt: unsupported field Opt.a: i64? (",
-        "report_drops_check.goose:1:14)\nskip var counter: unsupported global mutable variable (",
     ];
     var all = !r.all_translated && !r.has_errors;
     for l in lines {
@@ -373,7 +374,7 @@ fn main() {
         exit(1);
     }
     print("probe_check_ok");
-    if summary[..] != "hiss: translated 4 of 8 functions; left out 4 functions, 1 struct, 1 global\n" {
+    if summary[..] != "hiss: translated 5 of 8 functions; left out 3 functions, 1 struct\n" {
         print("probe_summary_ok mismatch: ", summary[..]);
         exit(1);
     }
@@ -385,7 +386,7 @@ fn main() {
     }
     print("summary_clean_ok");
     // A declaration left out is enough for --strict to fail; it is no error.
-    let r3 = check_file("var counter = 0;\nfn ok(x: i64) -> i64 { return x + 1; }\n", report, summary);
+    let r3 = check_file("var counter: i64[2] = [0, 0];\nfn ok(x: i64) -> i64 { return x + 1; }\n", report, summary);
     if r3.all_translated || r3.has_errors || r3.globals_left != 1 || r3.fns_translated != 1 {
         print("decl_only_not_clean_ok mismatch: ", summary[..], report[..]);
         exit(1);
@@ -428,15 +429,15 @@ fn main() {
     print("mirror_follow_defaults_ok");
     // Reasons name the cause: a write to a global variable is no write to an immutable binding.
     check_skip(
-        "var counter = 0; fn bump() -> i64 { counter += 1; return counter; }",
-        "-- hiss: skipped bump: unsupported assignment to global mutable variable counter (inline.goose:1:37)",
-        "hiss: unsupported assignment to global mutable variable counter (in bump)",
+        "var counter: i64[1] = [0]; fn bump() { counter[0] += 1; }",
+        "-- hiss: skipped bump: unsupported assignment to global mutable variable counter: of a type that holds an array, a slice or a reference, or that hiss does not translate: i64[1] (inline.goose:1:40)",
+        "hiss: unsupported assignment to global mutable variable counter: of a type",
         "global_assign_reason_ok",
     );
     check_skip(
-        "struct P { x: i64, y: i64 } var gp: P = P { x: 1, y: 2 }; fn set_gp() { gp.x = 3; }",
-        "-- hiss: skipped set_gp: unsupported assignment to global mutable variable gp (",
-        "hiss: unsupported assignment to global mutable variable gp (in set_gp)",
+        "struct P { x: i64, ys: i64[2] } var gp: P = P { x: 1, ys: [2, 3] }; fn set_gp() { gp.x = 3; }",
+        "-- hiss: skipped set_gp: unsupported assignment to global mutable variable gp: of a type that holds an array, a slice or a reference, or that hiss does not translate: P (",
+        "hiss: unsupported assignment to global mutable variable gp: of a type",
         "global_field_assign_reason_ok",
     );
     // A struct literal says why hiss does not write it.
