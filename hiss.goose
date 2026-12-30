@@ -1111,6 +1111,8 @@ fn load_file_into_db(
     for i in initial_count {
         visit_file_imports_env(cdb, cfg, env, i as i32);
     }
+    // What a program compiling these files loads besides their imports.
+    load_needed_type_files(cdb, cfg, env);
     return true;
 }
 
