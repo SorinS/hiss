@@ -61,3 +61,5 @@ import HissTests.Gen.PlaceArguments
 import HissTests.PlaceArgumentsProps
 import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
+import HissTests.Gen.MutualRecursion
+import HissTests.MutualRecursionProps
