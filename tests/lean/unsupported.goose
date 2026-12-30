@@ -116,9 +116,9 @@ fn main() {
         "caller_skip_ok",
     );
     check_skip(
-        "fn mk() -> i64 { return 1; } const N = mk(); fn f() -> i64 { return N; }",
-        "-- hiss: skipped f: unsupported constant N: initializer: call to mk",
-        "constant N: initializer: call to mk",
+        "fn mk(d: i64) -> i64 { print(d); return d; } const N = mk(2); fn f() -> i64 { return N; }",
+        "-- hiss: skipped f: unsupported constant N: initializer: call to mk, which hiss skips",
+        "constant N: initializer: call to mk, which hiss skips",
         "left_out_const_skip_ok",
     );
     check_skip(

@@ -3811,6 +3811,19 @@ fn write_own_array_lean_type(db: const CompilerDb&, st: const AnalysisState&, rh
     }
 }
 
+// The type of a constant without a written one whose initializer is a
+// call: the result type the function declares, read where it is written.
+fn write_call_result_type(db: const CompilerDb&, st: const AnalysisState&, rhs: i32, out: u8[>..]&) -> bool {
+    let k = db.nodes[rhs].kind;
+    guard k == AstKind.CallExpr || k == AstKind.UfcsCallExpr else { return false; }
+    let p = find_plan_by_node(db, st, rhs);
+    guard p >= 0 && p < st.plans.len else { return false; }
+    let rtxt, rfile = fn_result_text(db, st.plans[p].fn_node);
+    guard trim_ascii_ws(rtxt).len > 0 else { return false; }
+    write_lean_type_sym(db, st, rfile, trim_ascii_ws(rtxt), out);
+    return true;
+}
+
 fn write_const_decl(
     db:      const CompilerDb&,
     st:      const AnalysisState&,
@@ -3844,18 +3857,35 @@ fn write_const_decl(
             return true;
         }
     }
-    var head: u8[>..] = [];
-    head.append("def ");
-    write_lean_sym_ident(db, sym_id, sym_has_emitted_ns_collision(db, st, sym_id), head);
-    head.append(" : ");
-    if raw_ty.len > 0 { write_lean_type_sym(db, st, sym.type_span.file_id, raw_ty, head); }
-    else if (db.nodes[rhs].flags & ARRAY_LIT_FLAG_SELF_TY) != 0 { write_own_array_lean_type(db, st, rhs, head); }
-    else if !write_untyped_const_type(db, st, sym_id, rhs, head) { return false; }
-    out.append(head[..]);
-    out.append(" := ");
+    var ty: u8[>..] = [];
+    if raw_ty.len > 0 { write_lean_type_sym(db, st, sym.type_span.file_id, raw_ty, ty); }
+    else if (db.nodes[rhs].flags & ARRAY_LIT_FLAG_SELF_TY) != 0 { write_own_array_lean_type(db, st, rhs, ty); }
+    else if !write_untyped_const_type(db, st, sym_id, rhs, ty) && !write_call_result_type(db, st, rhs, ty) { return false; }
+    out.append("def ");
+    write_lean_sym_ident(db, sym_id, sym_has_emitted_ns_collision(db, st, sym_id), out);
+    out.append(" : ");
+    out.append(ty[..]);
+    out.append(" :=");
+    if (sym.sym_flags & SYM_FLAG_CONST_CALL) != 0 && call_init_may_abort(db, st, rhs, 0) {
+        write_aborting_init(db, st, ty[..], rhs, out);
+        return true;
+    }
+    out.append(" ");
     write_inline_expr(db, st, rhs, out, false);
     out.append("\n\n");
     return true;
+}
+
+// The value of a call constant whose initializer may abort
+// (call_init_may_abort): the initializer's where it does not, the type's
+// default where it does. Goose ends the program there, before main, so no
+// run of a function reads the constant then (sema call_const_problem).
+fn write_aborting_init(db: const CompilerDb&, st: const AnalysisState&, ty: const u8[:], rhs: i32, out: u8[>..]&) {
+    out.append("\n  match (show Res (");
+    out.append(ty);
+    out.append(") from do\n    return ");
+    write_inline_expr(db, st, rhs, out, false);
+    out.append(") with\n  | .ok v => v\n  | .error _ => default\n\n");
 }
 
 fn count_child_nodes(db: const CompilerDb&, node_id: i32) -> i32 {
@@ -4185,6 +4215,75 @@ fn sort_consts_by_deps(db: const CompilerDb&, all_cst: i32[>..]&) {
     for c in sorted { all_cst.push(c); }
 }
 
+fn mark_cycle_written(st: const AnalysisState&, cycle: i32, written: u8[>..]&) {
+    for i in st.plans.len {
+        if st.plans[i].cycle == cycle && plan_is_written(st, i as i32) { written[i] = 1; }
+    }
+}
+
+// Writes each constant whose initializer calls functions (const_is_deferred)
+// once the functions it calls are written, and the constants of that kind
+// it names: right after the last of them, so before any function naming the
+// constant, which has them as callees too (record_const_callees). True if
+// one could not be written.
+fn write_ready_consts(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    all_cst: const i32[:],
+    written: const u8[:],
+    done:    u8[>..]&,
+    out:     u8[>..]&,
+) -> bool {
+    var failed = false;
+    for round in inc_i64(all_cst.len) {
+        var wrote = false;
+        for ci in all_cst.len {
+            let c = all_cst[ci];
+            guard done[ci] == 0 && const_is_deferred(db, c) && const_ready(db, st, all_cst, written, done[..], const_rhs(db, c), 0) else { continue; }
+            if !write_const_decl(db, st, all_cst, c, out) { failed = true; }
+            done[ci] = 1;
+            wrote = true;
+        }
+        if !wrote { break; }
+    }
+    return failed;
+}
+
+// Whether every function an initializer calls is written, and every
+// constant it names that waits for one (const_is_deferred).
+recursive fn const_ready(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    all_cst: const i32[:],
+    written: const u8[:],
+    done:    const u8[:],
+    node:    i32,
+    depth:   i32,
+) -> bool {
+    guard node >= 0 && node < db.nodes.len else { return true; }
+    guard depth < 64 else { return false; }
+    let k = db.nodes[node].kind;
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        let p = find_plan_by_node(db, st, node);
+        guard p >= 0 && p < written.len && written[p] != 0 else { return false; }
+    }
+    let named = init_named_const(db, node);
+    if named >= 0 && const_is_deferred(db, named) {
+        var at: i64 = -1;
+        for i in all_cst.len {
+            if all_cst[i] == named { at = i; }
+        }
+        guard at >= 0 && done[at] != 0 else { return false; }
+    }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if !const_ready(db, st, all_cst, written, done, child, inc_i32(depth)) { return false; }
+        child = db.nodes[child].next;
+    }
+    return true;
+}
+
 fn write_skip_entry(db: const CompilerDb&, plan: const FnPlan, out: u8[>..]&, diags: u8[>..]&) {
     let fname = trim_ascii_ws(text_of(db, db.nodes[plan.fn_node].span));
     let fpath = file_path_of(db, plan.file_id);
@@ -4470,22 +4569,32 @@ fn emit_lean_module(
     // name, then the types, then the constants of a struct, an enum or an
     // array type, or naming one (const_is_late), each after what it names.
     for ci in all_cst.len {
-        if !const_is_late(db, all_cst[ci]) && !write_const_decl(db, st, all_cst[..], all_cst[ci], out) { any_skipped = true; }
+        let c = all_cst[ci];
+        if !const_is_late(db, c) && !const_is_deferred(db, c) && !write_const_decl(db, st, all_cst[..], c, out) { any_skipped = true; }
     }
     for ti in all_ty.len {
         write_type_decl(db, st, all_ty[..], all_ty[ti], out);
     }
     for ci in all_cst.len {
-        if const_is_late(db, all_cst[ci]) && !write_const_decl(db, st, all_cst[..], all_cst[ci], out) { any_skipped = true; }
+        let c = all_cst[ci];
+        if const_is_late(db, c) && !const_is_deferred(db, c) && !write_const_decl(db, st, all_cst[..], c, out) { any_skipped = true; }
     }
+    // The constants whose initializers call functions come each right
+    // after the last function it needs (write_ready_consts).
+    var written:    u8[>..] = [];
+    var const_done: u8[>..] = [];
+    for i in st.plans.len { written.push(0); }
+    for ci in all_cst.len { const_done.push(0); }
     var fn_buf:  u8[>..] = [];
     var err_buf: u8[>..] = [];
     var has_io_main = false;
     for ti in st.topo.len {
         let p = st.plans[st.topo[ti]];
         if p.cycle >= 0 {
-            if cycle_ends_at(st, st.topo[ti]) && !write_cycle_defs(db, st, p.cycle, out, diags, has_io_main) {
-                any_skipped = true;
+            if cycle_ends_at(st, st.topo[ti]) {
+                if !write_cycle_defs(db, st, p.cycle, out, diags, has_io_main) { any_skipped = true; }
+                mark_cycle_written(st, p.cycle, written);
+                if write_ready_consts(db, st, all_cst[..], written[..], const_done, out) { any_skipped = true; }
             }
             continue;
         }
@@ -4495,6 +4604,8 @@ fn emit_lean_module(
             out.append(fn_buf[..]);
             out.append("\n");
             if fn_is_io_entry_main(db, st, p) { has_io_main = true; }
+            written[st.topo[ti]] = 1;
+            if write_ready_consts(db, st, all_cst[..], written[..], const_done, out) { any_skipped = true; }
         } else {
             // settle_emit_skips decided these already; counted as skipped
             // all the same if one is left.
@@ -4502,6 +4613,9 @@ fn emit_lean_module(
             mark_skip(st.plans[st.topo[ti]], err_buf[..], db.nodes[p.fn_node].span);
             write_skip_entry(db, st.plans[st.topo[ti]], out, diags);
         }
+    }
+    for ci in all_cst.len {
+        if const_done[ci] == 0 && const_is_deferred(db, all_cst[ci]) { any_skipped = true; }
     }
     out.append("end ");
     out.append(ns_buf[..]);

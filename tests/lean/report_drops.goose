@@ -261,9 +261,9 @@ fn main() {
     );
     // What a `def` cannot evaluate leaves the constant out, and a use of it names why.
     check_skip(
-        "fn h(x: i64) -> i64 { return x * 2; } const CALLED = h(4); fn u() -> i64 { return CALLED; }",
-        "-- hiss: skipped u: unsupported constant CALLED: initializer: call to h (inline.goose:1:83)",
-        "hiss: unsupported constant CALLED: initializer: call to h (in u)",
+        "fn h(x: i64) -> i64 { print(x); return x; } const CALLED = h(4); fn u() -> i64 { return CALLED; }",
+        "-- hiss: skipped u: unsupported constant CALLED: initializer: call to h, which hiss skips (inline.goose:1:",
+        "hiss: unsupported constant CALLED: initializer: call to h, which hiss skips (in u)",
         "const_call_skip_ok",
     );
     check_skip(
@@ -273,9 +273,9 @@ fn main() {
         "const_div_skip_ok",
     );
     check_skip(
-        "fn h(x: i64) -> i64 { return x; } const C = h(1); const D = C + 1; fn u() -> i64 { return D; }",
-        "-- hiss: skipped u: unsupported constant D: initializer: constant C: initializer: call to h (",
-        "constant D: initializer: constant C: initializer: call to h (in u)",
+        "fn h(x: i64) -> i64 { print(x); return x; } const C = h(1); const D = C + 1; fn u() -> i64 { return D; }",
+        "-- hiss: skipped u: unsupported constant D: initializer: constant C: initializer: call to h, which hiss skips (",
+        "constant D: initializer: constant C: initializer: call to h, which hiss skips (in u)",
         "const_chain_skip_ok",
     );
     check_skip_debug(
@@ -327,9 +327,9 @@ fn main() {
         "decl_alias_reported_ok",
     );
     check_skip(
-        "fn h(x: i64) -> i64 { return x; } const C = h(1);",
-        "-- hiss: skipped const C: unsupported initializer: call to h (inline.goose:1:45)",
-        "hiss: unsupported initializer: call to h (in const C)",
+        "fn h(x: i64) -> i64 { print(x); return x; } const C = h(1);",
+        "-- hiss: skipped const C: unsupported initializer: call to h, which hiss skips (inline.goose:1:",
+        "hiss: unsupported initializer: call to h, which hiss skips (in const C)",
         "decl_const_reported_ok",
     );
     check_skip(
