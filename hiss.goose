@@ -17,6 +17,7 @@ import sema.types;
 import sema.aborts;
 import sema.terminates;
 import sema.generics;
+import sema.blocks;
 import emit.lean_fmt;
 import emit.lean_ctrl;
 import emit.lean;
@@ -654,6 +655,711 @@ fn point_at_generic(db: CompilerDb&, call_n: i32, generic: i32) {
     if sym >= 0 && sym < db.symbols.len { db.nodes[call_n].ref_sym = sym; }
 }
 
+// --- Function values and blocks (goose_spec.md §7.6) --------------------
+//
+// A call passing a generic function a block, `g(args) { ps => body }`, is
+// written as a call of an instance of g made for that call alone, whose
+// every `F(...)` calls a function lifted from the block: the block's body,
+// in the caller's module, its parameters the block's and then the
+// caller's variables the body names (sema/blocks.goose, block_captures).
+// The instance takes those variables as parameters after g's written
+// ones, the call hands them on, and each `F(...)` hands them to the lifted
+// function: a variable the caller may write is passed by reference, so
+// the existing return-and-rebind threads what the block writes back.
+// Each `F(...)` stays one call, so the block runs as often, and in the
+// order, that g calls it. A named function passed as a value instead is
+// called by name wherever g calls F; its instance is shared by calls
+// passing the same function.
+
+// Removes a child from its parent's list.
+fn unlink_child(db: CompilerDb&, parent: i32, child: i32) {
+    let p = db.nodes[child].prev;
+    let n = db.nodes[child].next;
+    if p >= 0 { db.nodes[p].next = n; } else { db.nodes[parent].first = n; }
+    if n >= 0 { db.nodes[n].prev = p; } else { db.nodes[parent].last = p; }
+    db.nodes[child].prev = -1;
+    db.nodes[child].next = -1;
+    db.nodes[child].parent = -1;
+}
+
+// Inserts child after `after` among parent's children; first where
+// `after` is -1.
+fn insert_child_after(db: CompilerDb&, parent: i32, after: i32, child: i32) {
+    let n = if after >= 0 { db.nodes[after].next } else { db.nodes[parent].first };
+    db.nodes[child].parent = parent;
+    db.nodes[child].prev = after;
+    db.nodes[child].next = n;
+    if after >= 0 { db.nodes[after].next = child; } else { db.nodes[parent].first = child; }
+    if n >= 0 { db.nodes[n].prev = child; } else { db.nodes[parent].last = child; }
+}
+
+// The k-th parameter of a function, or -1 (k = -1 too).
+fn nth_param(db: const CompilerDb&, fn_n: i32, k: i32) -> i32 {
+    var seen: i32 = 0;
+    var p = db.nodes[fn_n].first;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len && db.nodes[p].kind == AstKind.ParamDecl else { return -1; }
+        if seen == k { return p; }
+        seen = inc_i32(seen);
+        p = db.nodes[p].next;
+    }
+    return -1;
+}
+
+// Whether any text of a subtree (a span or an aux span, of its nodes and
+// of their binder, target and pattern lists) holds s.
+fn subtree_mentions(db: const CompilerDb&, root: i32, s: const u8[:]) -> bool {
+    var cur = root;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if slice_find(text_of(db, db.nodes[cur].span), s) >= 0 || slice_find(text_of(db, db.nodes[cur].aux_span), s) >= 0 { return true; }
+        var x = db.nodes[cur].extra_start;
+        for k in db.nodes[cur].extra_count {
+            guard x >= 0 && x < db.nodes.len else { break; }
+            if slice_find(text_of(db, db.nodes[x].span), s) >= 0 || slice_find(text_of(db, db.nodes[x].aux_span), s) >= 0 { return true; }
+            x = db.nodes[x].next;
+        }
+        cur = advance_preorder(db, root, cur);
+    }
+    return false;
+}
+
+// A name for an instance's parameter that takes the caller's variable
+// `base`: `base__c`, numbered where the instance's text holds it.
+fn fresh_param_name(db: const CompilerDb&, root: i32, base: const u8[:], taken: const u8[..64][>..]&, out: u8[..64]&) -> bool {
+    for n in 100 {
+        var cand: u8[..64] = [];
+        var num:  u8[>..]  = [];
+        if n > 0 { format_int(num, n); }
+        guard copy_bounded_str_checked(cand, base) && append_bounded_str_checked(cand, "__c") && append_bounded_str_checked(cand, num[..]) else { return false; }
+        if !subtree_mentions(db, root, cand[..]) && !name_listed(taken, cand[..]) {
+            copy_bounded_str(out, cand[..]);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a function or other global of the program has the bare name s.
+fn symbol_named(db: const CompilerDb&, s: const u8[:]) -> bool {
+    for i in db.symbols.len {
+        if strip_ns_prefix(trim_ascii_ws(text_of(db, db.symbols[i].name_span))) == s { return true; }
+    }
+    return false;
+}
+
+// The name of the function lifted from a block of `caller`'s:
+// `blk__caller`, numbered where taken.
+fn lifted_name(db: const CompilerDb&, caller: i32, mt: const MonoTables&, out: u8[..128]&) {
+    var base: u8[..120] = [];
+    let _ = append_bounded_str_checked(base, "blk__") && append_bounded_str_checked(base, strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[caller].span))));
+    for n in 1000 {
+        var num: u8[>..] = [];
+        if n > 0 {
+            num.push('_');
+            format_int(num, add_i64(n, 1));
+        }
+        copy_bounded_str(out, base[..]);
+        let _ = append_bounded_str_checked(out, num[..]);
+        if !symbol_named(db, out[..]) && find_mono_text(mt.names, out[..]) < 0 { return; }
+    }
+}
+
+// A function value's name as a call in another file and namespace takes
+// it: qualified, `::f` for a global one (goose_spec.md §11.1).
+fn fv_call_text(db: const CompilerDb&, sym: i32, out: u8[..256]&) -> bool {
+    let q = trim_ascii_ws(text_of(db, db.symbols[sym].qual_span));
+    out.clear();
+    if slice_find(q, "::") < 0 && !append_bounded_str_checked(out, "::") { return false; }
+    return append_bounded_str_checked(out, q);
+}
+
+// Writes each use of function value `fname` in an instance as the named
+// function: its calls call it, an identifier handing F on names it.
+fn rewrite_named_fv(db: CompilerDb&, inst: i32, fname: const u8[:], sym: i32) -> bool {
+    var calls:  i32[>..] = [];
+    var passed: i32[>..] = [];
+    guard fv_uses(db, inst, fname, calls, passed).len == 0 else { return false; }
+    var t: u8[..256] = [];
+    guard fv_call_text(db, sym, t) else { return false; }
+    for c in calls {
+        db.nodes[c].span = put_text_at(db, t[..], db.nodes[c].span.file_id, db.nodes[c].span.line, db.nodes[c].span.col);
+        db.nodes[c].ref_sym = sym;
+    }
+    for p in passed {
+        db.nodes[p].span = put_text_at(db, t[..], db.nodes[p].span.file_id, db.nodes[p].span.line, db.nodes[p].span.col);
+        db.nodes[p].ref_sym = sym;
+    }
+    return true;
+}
+
+// A copy of template tmpl, its type parameters `pnames` bound to `texts`
+// and its untyped parameters typed `utexts`, named `name`, outside any
+// module: what an instance starts from (attach_fn adds it).
+fn detached_clone(
+    db:     CompilerDb&,
+    tmpl:   i32,
+    name:   const u8[:],
+    pnames: const u8[..64][>..]&,
+    texts:  const u8[..128][>..]&,
+    utexts: const u8[..128][>..]&,
+) -> i32 {
+    let cid = clone_subtree_subst(db, tmpl, db.nodes[tmpl].parent, pnames, texts, 0);
+    guard cid >= 0 else { return -1; }
+    db.nodes[cid].span = put_text_at(db, name, db.nodes[tmpl].span.file_id, db.nodes[tmpl].span.line, db.nodes[tmpl].span.col);
+    db.nodes[cid].flags = db.nodes[cid].flags & (255 ^ FN_FLAG_GENERIC);
+    db.nodes[cid].mod_flags = db.nodes[cid].mod_flags & (65535 ^ FN_MOD_GENERIC);
+    db.nodes[cid].gen_start = 0;
+    db.nodes[cid].gen_count = 0;
+    type_untyped_params(db, cid, utexts);
+    return cid;
+}
+
+// Declares a function made outside any module, and appends it to module
+// mod_id: its symbol, qualified by the namespace its node's file has, or
+// that a written `ns::` declares.
+fn attach_fn(db: CompilerDb&, fn_n: i32, mod_id: i32) -> i32 {
+    let msp = db.nodes[fn_n].span;
+    let fid = msp.file_id;
+    let file_ns = if fid >= 0 && fid < db.files.len { trim_ascii_ws(text_of(db, db.files[fid].ns_span)) } else { "" };
+    let ns = effective_decl_ns(db, file_ns, fn_n);
+    var qbuf: u8[>..] = [];
+    if ns.len > 0 {
+        qbuf.append(ns);
+        qbuf.append("::");
+    }
+    qbuf.append(trim_ascii_ws(text_of(db, msp)));
+    let qsp = put_text_at(db, qbuf[..], fid, msp.line, msp.col);
+    let sym_id = add_symbol(db, Symbol {
+        kind:      SymKind.FnSym,
+        name_span: msp,
+        qual_span: qsp,
+        type_span: db.nodes[fn_n].aux_span,
+        decl_node: fn_n,
+        mod_flags: db.nodes[fn_n].mod_flags,
+        span:      msp,
+        ..
+    });
+    db.nodes[fn_n].ref_sym = sym_id;
+    db.nodes[fn_n].parent = -1;
+    append_child(db, mod_id, fn_n);
+    return sym_id;
+}
+
+// Whether a type is a primitive scalar: a variable of it, which nothing
+// writes through, may be copied (`let` binds it for good, §4.4).
+fn ty_is_prim_scalar(t: const TyText&) -> bool {
+    return t.sfx.len == 0 && t.sym < 0 && t.base.len > 0 && t.base[..] != "void";
+}
+
+// The parameter type a caller's variable takes in the lifted function and
+// the instance (block_captures): what a `var` holds, by reference (`T&`),
+// so that what the block writes is the caller's; a reference or a slice
+// as it is; a `let` or a parameter of a primitive type, by value. Other
+// variables a block might write through a view of (§9.5) hiss does not
+// pass: false.
+fn capture_type(db: const CompilerDb&, caller: i32, tb: i32, cap: const Capture&, out: u8[..256]&) -> bool {
+    let d = cap.decl;
+    let dk = db.nodes[d].kind;
+    var t = TyText { .. };
+    var writable = false;
+    if dk == AstKind.ParamDecl && db.nodes[d].parent == caller {
+        let sp = db.nodes[d].aux_span;
+        guard ty_parse(db, text_of(db, sp), sp.file_id, t) else { return false; }
+        writable = (db.nodes[d].extra_flags & PARAM_FLAG_VAR) != 0;
+    } else if dk == AstKind.LetDecl {
+        let sp = db.nodes[d].aux_span;
+        if trim_ascii_ws(text_of(db, sp)).len > 0 {
+            guard ty_parse(db, text_of(db, sp), sp.file_id, t) else { return false; }
+        } else {
+            var ident = ident_named_in(db, tb, cap.name[..], -1);
+            if ident < 0 { ident = ident_named_in(db, caller, cap.name[..], d); }
+            guard ident >= 0 else { return false; }
+            let a = untyped_local_ty(db, d, ident, 0);
+            guard a.kind == ARG_TYPED else { return false; }
+            t = a.ty;
+        }
+        writable = db.nodes[d].op_tok == TOK_VAR;
+    } else if dk == AstKind.ParamDecl {
+        var ident = ident_named_in(db, tb, cap.name[..], -1);
+        if ident < 0 { ident = ident_named_in(db, caller, cap.name[..], d); }
+        let for_n = enclosing_for_of(db, tb, d);
+        guard ident >= 0 && for_n >= 0 else { return false; }
+        let a = if trim_ascii_ws(text_of(db, db.nodes[d].aux_span)).len > 0 { arg_written(db, db.nodes[d].aux_span, true) } else { for_binder_ty(db, for_n, ident) };
+        guard a.kind == ARG_TYPED else { return false; }
+        t = a.ty;
+    } else {
+        return false;
+    }
+    if writable {
+        guard !ty_is_ref(t) else { return false; }
+        let r = ty_ref_to(t);
+        return ty_render(r, out);
+    }
+    guard ty_is_ref(t) || ty_is_slice(t) || ty_is_prim_scalar(t) else { return false; }
+    return ty_render(t, out);
+}
+
+// An identifier under root named s, which the caller's types gave a type
+// (for an untyped local's or a loop binder's type): in a block's body, any
+// (a name there that the caller's variable has is that variable,
+// block_captures); elsewhere in the caller, one that names the variable
+// declared by `decl` (its symbol, resolved by the caller's names).
+fn ident_named_in(db: const CompilerDb&, root: i32, s: const u8[:], decl: i32) -> i32 {
+    let dsym = if decl >= 0 { db.nodes[decl].ref_sym } else { -1 };
+    var cur = root;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if db.nodes[cur].kind == AstKind.Ident && trim_ascii_ws(text_of(db, db.nodes[cur].span)) == s
+            && (decl < 0 || (dsym >= 0 && db.nodes[cur].ref_sym == dsym)) {
+            return cur;
+        }
+        cur = advance_preorder(db, root, cur);
+    }
+    return -1;
+}
+
+// The type an untyped block parameter takes from an argument of a call
+// of its function value in the instance (goose's NaturalType, and RefArg,
+// §4.1, §7.6): a fixed-size value's own (a copy, a reference staying
+// one), a temporary's, a non-fixed variable's by reference. False for a
+// constant, which goose passes as a literal parameter (§7.7), a non-fixed
+// field or element (place arguments are another PR's), or a type hiss
+// does not infer or the caller's file would read otherwise.
+fn fv_arg_type(db: const CompilerDb&, arg: i32, caller_file: i32, out: u8[..256]&) -> bool {
+    let a = arg_ty(db, arg);
+    guard a.kind == ARG_TYPED && reads_same_in(db, a.ty, caller_file) else { return false; }
+    if ty_fixed_size(db, a.ty, 0) || !a.lvalue { return ty_render(a.ty, out); }
+    guard db.nodes[arg].kind == AstKind.Ident else { return false; }
+    let r = ty_ref_to(a.ty);
+    return ty_render(r, out);
+}
+
+// The types of a block's parameters, `out[i]` the i-th's: a written one
+// as written, an untyped one what every call of the function value in
+// the instance passes (fv_arg_type), which must agree. "" where hiss has
+// one, else why not.
+fn block_param_types(db: const CompilerDb&, params: const BlockParam[..16]&, arity: i32, calls: const i32[>..]&, caller_file: i32, out: u8[..256][>..]&) -> const u8[:] {
+    out.clear();
+    for i in arity {
+        var t: u8[..256] = [];
+        if i < params.len && params[i].typed {
+            copy_bounded_str(t, trim_ascii_ws(text_of(db, params[i].ty)));
+        } else {
+            var have = false;
+            for c in calls {
+                var ct: u8[..256] = [];
+                guard fv_arg_type(db, nth_child(db, c, i), caller_file, ct) else {
+                    return "block argument given an argument of a type hiss does not pass to it";
+                }
+                if have && ct[..] != t[..] { return "block argument given arguments of different types"; }
+                t = ct;
+                have = true;
+            }
+            guard have else { return "block argument whose parameter no call types"; }
+        }
+        out.push(t);
+    }
+    return "";
+}
+
+// What a call of a function value gives its value to, as sema/aborts.goose's
+// value_is_used reads it: nothing (FV_DROPPED), something (FV_USED), or the
+// end of a block inside the instance, whose own function's use of it the
+// block's instance decides in turn (FV_PASSED).
+const FV_DROPPED: u8 = 0;
+const FV_USED:    u8 = 1;
+const FV_PASSED:  u8 = 2;
+
+fn fv_value_use(db: const CompilerDb&, node_id: i32) -> u8 {
+    var cur = node_id;
+    for step in db.nodes.len {
+        let p = db.nodes[cur].parent;
+        guard p >= 0 && p < db.nodes.len else { return FV_DROPPED; }
+        let pk = db.nodes[p].kind;
+        let is_block = db.nodes[cur].kind == AstKind.Block;
+        if pk == AstKind.FnDecl {
+            let gives = trim_ascii_ws(text_of(db, db.nodes[p].aux_span)) != "void" || db.nodes[p].ret_count > 0;
+            return if gives { FV_USED } else { FV_DROPPED };
+        }
+        if pk == AstKind.TrailingBlock { return FV_PASSED; }
+        if pk == AstKind.Block {
+            guard db.nodes[cur].next < 0 else { return FV_DROPPED; }
+        } else if pk == AstKind.ForStmt || pk == AstKind.WhileStmt || pk == AstKind.LoopStmt || pk == AstKind.DeferStmt
+            || pk == AstKind.GuardStmt {
+            return if is_block { FV_DROPPED } else { FV_USED };
+        } else if pk == AstKind.LetDecl {
+            return if trim_ascii_ws(text_of(db, db.nodes[p].span)) != "_" { FV_USED } else { FV_DROPPED };
+        } else if pk == AstKind.IfStmt || pk == AstKind.IfExpr || pk == AstKind.MatchStmt {
+            guard db.nodes[p].first != cur else { return FV_USED; }
+        } else if pk != AstKind.MatchArm && pk != AstKind.BlockExpr {
+            return FV_USED;
+        }
+        cur = p;
+    }
+    return FV_DROPPED;
+}
+
+// The result type of the function lifted from a block (blk, typed as
+// giving nothing), from what the calls of the function value give their
+// value to (`use`, the most of fv_value_use's): where its body ends in a
+// value, that value's type; where no call takes it, none, if the value is
+// a call (written as a statement), a name or a literal, whose dropping
+// changes nothing. "" for none. False where that type is none hiss
+// writes: a constant, which goose adapts at each call (§7.6), a type it
+// does not infer, or not of a fixed size.
+fn block_result_type(db: const CompilerDb&, blk: i32, use: u8, caller_file: i32, out: u8[..256]&) -> bool {
+    out.clear();
+    let body = db.nodes[blk].last;
+    let tail = if body >= 0 && body < db.nodes.len { db.nodes[body].last } else { -1 };
+    guard tail >= 0 && tail < db.nodes.len && !is_stmt_kind(db.nodes[tail].kind) else { return use != FV_USED; }
+    let k = db.nodes[tail].kind;
+    let a = arg_ty(db, tail);
+    let typed = a.kind == ARG_TYPED && ty_fixed_size(db, a.ty, 0) && reads_same_in(db, a.ty, caller_file);
+    let droppable = k == AstKind.CallExpr || k == AstKind.UfcsCallExpr || k == AstKind.Ident || is_lit_kind(k);
+    if use != FV_USED && droppable && !(use == FV_PASSED && typed) { return true; }
+    guard typed else { return false; }
+    var t = a.ty;
+    t.cq = false;
+    return ty_render(t, out);
+}
+
+// Why an instance whose template has no written result and ends in a
+// call of a function value is left out (sema/generics.goose,
+// body_gives_value): that call gives a value, which goose takes for the
+// template's result, where hiss would write it as giving none. A lifted
+// function's result is `res`; a named one's is its own.
+fn fv_tail_problem(db: const CompilerDb&, inst: i32, fvnames: const u8[..64][>..]&, extras: const i32[>..]&, res: const u8[:]) -> bool {
+    guard db.nodes[inst].ret_count == 0 && trim_ascii_ws(text_of(db, db.nodes[inst].aux_span)) == "void" else { return false; }
+    let body = db.nodes[inst].last;
+    let tail = if body >= 0 && body < db.nodes.len && db.nodes[body].kind == AstKind.Block { db.nodes[body].last } else { -1 };
+    guard tail >= 0 && tail < db.nodes.len && db.nodes[tail].kind == AstKind.CallExpr else { return false; }
+    let t = trim_ascii_ws(text_of(db, db.nodes[tail].span));
+    for k in fvnames.len {
+        guard fvnames[k][..] == t else { continue; }
+        guard db.nodes[extras[k]].kind != AstKind.TrailingBlock else { return res.len > 0; }
+        let s = named_fv_sym(db, extras[k]);
+        guard s >= 0 else { return true; }
+        let d = db.symbols[s].decl_node;
+        return db.nodes[d].ret_count > 0 || trim_ascii_ws(text_of(db, db.nodes[d].aux_span)) != "void";
+    }
+    return false;
+}
+
+// What instance and lifted function a call passing a block is written as,
+// computed before either is made (plan_block_call).
+// The lists it holds besides (BlockLists): its parameters' names and
+// types, the captured variables and their types.
+struct BlockPlan {
+    tb:     i32              = -1,
+    arity:  i32              = 0,
+    params: BlockParam[..16] = [],
+}
+
+struct BlockLists {
+    pnames:    u8[..64][>..]&,
+    ptypes:    u8[..256][>..]&,
+    caps:      Capture[>..]&,
+    cap_types: u8[..256][>..]&,
+}
+
+// Leaves a reason on a call's trailing block, which keeps its caller out
+// (sema/blocks.goose, fv_note): false.
+fn refuse_fv_call(db: CompilerDb&, call_n: i32, why: const u8[:]) -> bool {
+    let tb = call_trailing_block(db, call_n);
+    if tb >= 0 {
+        var w: u8[>..] = [];
+        w.append(why);
+        db.nodes[tb].aux_span = put_text_at(db, w[..], db.nodes[tb].span.file_id, db.nodes[tb].span.line, db.nodes[tb].span.col);
+    }
+    return false;
+}
+
+// The function lifted from a block, outside any module: named `name`, in
+// the caller's file and namespace, its parameters the block's and then
+// the captured variables, its body a copy of the block's.
+fn make_lifted_fn(db: CompilerDb&, caller: i32, plan: const BlockPlan&, bl: const BlockLists&, name: const u8[:]) -> i32 {
+    let tsp = db.nodes[plan.tb].span;
+    let csp = db.nodes[caller].span;
+    let fid = csp.file_id;
+    let line = if tsp.line > 0 { tsp.line } else { csp.line };
+    let blk = new_node(db, AstKind.FnDecl, put_text_at(db, name, fid, line, csp.col));
+    db.nodes[blk].decl_ns_span = db.nodes[caller].decl_ns_span;
+    db.nodes[blk].extra_flags = db.nodes[caller].extra_flags & IDENT_FLAG_GLOBAL_QUAL;
+    db.nodes[blk].aux_span = put_text(db, "void");
+    db.nodes[blk].end_line = db.nodes[caller].end_line;
+    for i in bl.pnames.len {
+        let p = new_node(db, AstKind.ParamDecl, put_text_at(db, bl.pnames[i][..], fid, line, csp.col));
+        db.nodes[p].aux_span = put_text_at(db, bl.ptypes[i][..], fid, line, csp.col);
+        append_child(db, blk, p);
+    }
+    for i in bl.caps.len {
+        let p = new_node(db, AstKind.ParamDecl, put_text_at(db, bl.caps[i].name[..], fid, line, csp.col));
+        db.nodes[p].aux_span = put_text_at(db, bl.cap_types[i][..], fid, line, csp.col);
+        append_child(db, blk, p);
+    }
+    var none_n: u8[..64][>..]  = [];
+    var none_t: u8[..128][>..] = [];
+    let body = clone_subtree_subst(db, db.nodes[plan.tb].first, blk, none_n, none_t, 0);
+    guard body >= 0 else { return -1; }
+    append_child(db, blk, body);
+    return blk;
+}
+
+// What a call passing a block needs (BlockPlan), or why hiss leaves it
+// out: the block's parameters and captured variables, and their types,
+// which the instance `inst` (typed, its calls of F unchanged) shows.
+fn plan_block_call(db: CompilerDb&, call_n: i32, caller: i32, inst: i32, fname: const u8[:], plan: BlockPlan&, bl: BlockLists&, calls: i32[>..]&) -> const u8[:] {
+    var passed: i32[>..] = [];
+    guard fv_uses(db, inst, fname, calls, passed).len == 0 && passed.len == 0 else { return "block argument its function passes on"; }
+    plan.arity = calls_arity(db, calls);
+    guard block_params(db, plan.tb, plan.params) else { return "block argument whose parameters hiss does not read"; }
+    block_param_names(plan.params, plan.arity, bl.pnames);
+    let cw = block_captures(db, call_n, caller, plan.tb, bl.pnames, bl.caps);
+    guard cw.len == 0 else { return cw; }
+    let cfile = db.nodes[caller].span.file_id;
+    for c in bl.caps {
+        var t: u8[..256] = [];
+        guard capture_type(db, caller, plan.tb, c, t) else { return "block argument naming a variable hiss does not pass to it"; }
+        bl.cap_types.push(t);
+    }
+    return block_param_types(db, plan.params, plan.arity, calls, cfile, bl.ptypes);
+}
+
+// Points a call passing function values at its instance: the function
+// values left out, the captured variables (`caps`, named in the caller)
+// handed on after the written arguments.
+fn point_fv_call(db: CompilerDb&, call_n: i32, extras: const i32[>..]&, written: i32, caps: const Capture[>..]&, name: const u8[:], sym: i32) {
+    for x in extras { unlink_child(db, call_n, x); }
+    let sp = db.nodes[call_n].span;
+    var after = if written > 0 { nth_child(db, call_n, dec_i32(written)) } else { -1 };
+    for c in caps {
+        let id = new_node(db, AstKind.Ident, put_text_at(db, c.name[..], sp.file_id, sp.line, sp.col));
+        db.nodes[id].ref_sym = db.nodes[c.decl].ref_sym;
+        insert_child_after(db, call_n, after, id);
+        after = id;
+    }
+    db.nodes[call_n].span = put_text_at(db, name, sp.file_id, sp.line, sp.col);
+    db.nodes[call_n].ref_sym = sym;
+    db.nodes[call_n].gen_start = 0;
+    db.nodes[call_n].gen_count = 0;
+}
+
+// Each call of function value F in the instance calls the lifted function
+// `bname`, handing it the instance's parameters `cnames` after F's own
+// arguments; the instance takes those parameters after its written ones.
+fn rewrite_block_calls(
+    db:      CompilerDb&,
+    inst:    i32,
+    calls:   const i32[>..]&,
+    bname:   const u8[:],
+    bsym:    i32,
+    plan:    const BlockPlan&,
+    bl:      const BlockLists&,
+    cnames:  const u8[..64][>..]&,
+    written: i32,
+) {
+    for c in calls {
+        let sp = db.nodes[c].span;
+        db.nodes[c].span = put_text_at(db, bname, sp.file_id, sp.line, sp.col);
+        db.nodes[c].ref_sym = bsym;
+        for nm in cnames {
+            append_child(db, c, new_node(db, AstKind.Ident, put_text_at(db, nm[..], sp.file_id, sp.line, sp.col)));
+        }
+    }
+    let isp = db.nodes[inst].span;
+    let cfile = db.nodes[plan.tb].span.file_id;
+    var after = nth_param(db, inst, dec_i32(written));
+    for i in cnames.len {
+        let p = new_node(db, AstKind.ParamDecl, put_text_at(db, cnames[i][..], isp.file_id, isp.line, isp.col));
+        db.nodes[p].aux_span = put_text_at(db, bl.cap_types[i][..], cfile, isp.line, isp.col);
+        insert_child_after(db, inst, after, p);
+        after = p;
+    }
+}
+
+// The key of an instance for a call passing function values: its
+// template's type arguments, then each function value, a named one by its
+// qualified name, a block by its call (an instance of its own). Also the
+// texts its name is mangled from.
+fn fv_instance_key(
+    db:     const CompilerDb&,
+    call_n: i32,
+    tmpl:   i32,
+    texts:  const u8[..128][>..]&,
+    utexts: const u8[..128][>..]&,
+    extras: const i32[>..]&,
+    key:    u8[..640]&,
+    ntexts: u8[..128][>..]&,
+) -> bool {
+    var all: u8[..128][>..] = [];
+    ntexts.clear();
+    for t in texts { all.push(t); ntexts.push(t); }
+    for t in utexts { all.push(t); ntexts.push(t); }
+    for x in extras {
+        var b: u8[..128] = [];
+        if db.nodes[x].kind == AstKind.TrailingBlock {
+            var num: u8[>..] = [];
+            format_int(num, call_n);
+            guard append_bounded_str_checked(b, "block@") && append_bounded_str_checked(b, num[..]) else { return false; }
+            all.push(b);
+            var nb: u8[..128] = [];
+            copy_bounded_str(nb, "blk");
+            ntexts.push(nb);
+        } else {
+            let s = named_fv_sym(db, x);
+            guard s >= 0 && append_bounded_str_checked(b, "fn ") && append_bounded_str_checked(b, trim_ascii_ws(text_of(db, db.symbols[s].qual_span))) else { return false; }
+            all.push(b);
+            var nb: u8[..128] = [];
+            copy_bounded_str(nb, strip_ns_prefix(trim_ascii_ws(text_of(db, db.symbols[s].name_span))));
+            ntexts.push(nb);
+        }
+    }
+    return mono_key_of(tmpl, all, key);
+}
+
+// Instantiates a call passing function values that infer_generic_call
+// decided (gc.fvs): true where it now calls an instance; false, with a
+// note on its trailing block, where hiss leaves it out (the caller is
+// skipped). The instance's names and types are those of the template's
+// with gc's type arguments; each use of a named function value calls it
+// by name (rewrite_named_fv); a block is lifted (make_lifted_fn).
+// Whether a function is an instance of template tmpl (MonoTables).
+fn is_instance_of(mt: const MonoTables&, fn_n: i32, tmpl: i32) -> bool {
+    for k in mt.nodes.len {
+        if mt.nodes[k] == fn_n && mt.templates[k] == tmpl { return true; }
+    }
+    return false;
+}
+
+// The type parameters of a call's template that its type arguments bind
+// (`pnames`, with `texts`; its untyped parameters' types `utexts`) and
+// those its function values take (`fvnames`), from infer_generic_call's
+// choice. False where a text is too long.
+fn fv_choice_names(
+    db:      const CompilerDb&,
+    gc:      const GenericChoice&,
+    pnames:  u8[..64][>..]&,
+    fvnames: u8[..64][>..]&,
+    texts:   u8[..128][>..]&,
+    utexts:  u8[..128][>..]&,
+) -> bool {
+    var gnames: u8[..64][>..] = [];
+    collect_gen_param_names(db, gc.tmpl, gnames);
+    for i in gnames.len {
+        if fv_param_listed(gc.fvs, i as i32) { fvnames.push(gnames[i]); } else { pnames.push(gnames[i]); }
+    }
+    for i in gc.texts.len {
+        var b: u8[..128] = [];
+        guard copy_bounded_str_checked(b, gc.texts[i][..]) else { return false; }
+        if i < pnames.len { texts.push(b); } else { utexts.push(b); }
+    }
+    return true;
+}
+
+// Lifts a call's trailing block into the caller's module and points each
+// call of its function value in the instance `inst` (named, typed, its
+// calls of F unchanged) at it, with the captured variables (bl); "", or
+// why hiss leaves the call out, before anything is changed.
+fn lift_block(
+    db:      CompilerDb&,
+    call_n:  i32,
+    caller:  i32,
+    inst:    i32,
+    fvnames: const u8[..64][>..]&,
+    extras:  const i32[>..]&,
+    written: i32,
+    mt:      const MonoTables&,
+    bl:      BlockLists&,
+) -> const u8[:] {
+    type_check_function(db, inst);
+    var plan = BlockPlan { .. };
+    plan.tb = extras[dec_i64(extras.len)];
+    var calls: i32[>..] = [];
+    let pw = plan_block_call(db, call_n, caller, inst, fvnames[dec_i64(fvnames.len)][..], plan, bl, calls);
+    guard pw.len == 0 else { return pw; }
+    var cnames: u8[..64][>..] = [];
+    for c in bl.caps {
+        var nm: u8[..64] = [];
+        guard fresh_param_name(db, inst, c.name[..], cnames, nm) else { return "block argument naming a variable hiss does not pass to it"; }
+        cnames.push(nm);
+    }
+    var bname: u8[..128] = [];
+    lifted_name(db, caller, mt, bname);
+    let blk = make_lifted_fn(db, caller, plan, bl, bname[..]);
+    guard blk >= 0 else { return "block argument hiss does not lift"; }
+    process_fn_decl(db, blk, false);
+    type_check_function(db, blk);
+    var use = FV_DROPPED;
+    for c in calls {
+        let u = fv_value_use(db, c);
+        if u == FV_USED || (u == FV_PASSED && use == FV_DROPPED) { use = u; }
+    }
+    var res: u8[..256] = [];
+    let cfile = db.nodes[caller].span.file_id;
+    guard block_result_type(db, blk, use, cfile, res) else { return "block argument whose value hiss does not type"; }
+    if res.len > 0 { db.nodes[blk].aux_span = put_text_at(db, res[..], cfile, db.nodes[blk].span.line, db.nodes[blk].span.col); }
+    guard !fv_tail_problem(db, inst, fvnames, extras, res[..]) else { return "generic call of a function whose result type goose infers"; }
+    let bsym = attach_fn(db, blk, db.nodes[caller].parent);
+    rewrite_block_calls(db, inst, calls, bname[..], bsym, plan, bl, cnames, written);
+    process_fn_decl(db, inst, false);
+    return "";
+}
+
+fn instantiate_fv_call(db: CompilerDb&, call_n: i32, caller: i32, gc: const GenericChoice&, mt: MonoTables&) -> bool {
+    let tmpl = gc.tmpl;
+    // A call in an instance of its own template: each round would make
+    // another (goose rejects the program, §7.7).
+    guard !is_instance_of(mt, caller, tmpl) else { return refuse_fv_call(db, call_n, "block argument to its own function's instance, recursively"); }
+    var pnames:  u8[..64][>..]  = [];
+    var fvnames: u8[..64][>..]  = [];
+    var texts:   u8[..128][>..] = [];
+    var utexts:  u8[..128][>..] = [];
+    guard fv_choice_names(db, gc, pnames, fvnames, texts, utexts) else { return refuse_fv_call(db, call_n, "generic call with a type argument too long for hiss"); }
+    var extras: i32[>..] = [];
+    call_extra_nodes(db, call_n, gc.fvs.len as i32, extras);
+    guard extras.len == fvnames.len else { return refuse_fv_call(db, call_n, "generic call hiss does not instantiate"); }
+    let written = sub_i32(count_call_args(db, call_n), extras.len as i32);
+    let tb = call_trailing_block(db, call_n);
+    var key:    u8[..640]      = [];
+    var ntexts: u8[..128][>..] = [];
+    guard fv_instance_key(db, call_n, tmpl, texts, utexts, extras, key, ntexts) else { return refuse_fv_call(db, call_n, "generic call with a type argument too long for hiss"); }
+    var none: Capture[>..] = [];
+    let existing = find_mono_text(mt.keys, key[..]);
+    if existing >= 0 && tb < 0 {
+        point_fv_call(db, call_n, extras, written, none, mt.names[existing][..], mt.syms[existing]);
+        return true;
+    }
+    guard count_tmpl_insts(mt.templates, tmpl) < 512 else { return refuse_fv_call(db, call_n, "generic instantiation limit exceeded (512)"); }
+    var mname: u8[..128] = [];
+    unique_mono_name(db, mt, tmpl, ntexts, mname);
+    let inst = detached_clone(db, tmpl, mname[..], pnames, texts, utexts);
+    guard inst >= 0 else { return refuse_fv_call(db, call_n, "generic call hiss does not instantiate"); }
+    guard tb >= 0 || !fv_tail_problem(db, inst, fvnames, extras, "") else { return refuse_fv_call(db, call_n, "generic call of a function whose result type goose infers"); }
+    for k in extras.len {
+        guard db.nodes[extras[k]].kind != AstKind.TrailingBlock else { continue; }
+        guard rewrite_named_fv(db, inst, fvnames[k][..], named_fv_sym(db, extras[k])) else { return refuse_fv_call(db, call_n, "function value hiss does not resolve"); }
+    }
+    process_fn_decl(db, inst, false);
+    var pnames_b:  u8[..64][>..]  = [];
+    var ptypes:    u8[..256][>..] = [];
+    var caps:      Capture[>..]   = [];
+    var cap_types: u8[..256][>..] = [];
+    var bl = BlockLists { pnames: pnames_b, ptypes: ptypes, caps: caps, cap_types: cap_types };
+    if tb >= 0 {
+        let why = lift_block(db, call_n, caller, inst, fvnames, extras, written, mt, bl);
+        guard why.len == 0 else { return refuse_fv_call(db, call_n, why); }
+    }
+    let isym = attach_fn(db, inst, db.nodes[tmpl].parent);
+    mt.keys.push(key);
+    mt.names.push(mname);
+    mt.nodes.push(inst);
+    mt.syms.push(isym);
+    mt.templates.push(tmpl);
+    point_fv_call(db, call_n, extras, written, bl.caps, mname[..], isym);
+    return true;
+}
+
 // One round of instantiating the generic functions that calls without type
 // arguments call (sema/generics.goose decides each call), in every function
 // but a generic one. How many calls it pointed at an instance.
@@ -662,7 +1368,9 @@ fn infer_round(db: CompilerDb&, mt: MonoTables&) -> i32 {
     generic_fn_names(db, names);
     var fns: i32[>..] = [];
     plain_fns(db, fns, true);
-    var made: i32 = 0;
+    var made:    i32      = 0;
+    var sites:   i32[>..] = [];
+    var callers: i32[>..] = [];
     for fn_n in fns {
         var cur = fn_n;
         for step in db.nodes.len {
@@ -671,12 +1379,24 @@ fn infer_round(db: CompilerDb&, mt: MonoTables&) -> i32 {
             let named = names.get(hash(strip_ns_prefix(text_of(db, db.nodes[cur].span)))) != null;
             if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && db.nodes[cur].gen_count == 0 && named {
                 let gc = infer_generic_call(db, cur, fn_n);
-                if gc.tmpl >= 0 && instantiate_choice(db, cur, gc, mt) { made = inc_i32(made); }
+                if gc.tmpl >= 0 && gc.fvs.len > 0 {
+                    sites.push(cur);
+                    callers.push(fn_n);
+                }
+                else if gc.tmpl >= 0 && instantiate_choice(db, cur, gc, mt) { made = inc_i32(made); }
                 else if gc.concrete >= 0 { point_at_concrete(db, cur, gc.concrete); }
                 else if gc.why.len > 0 { point_at_generic(db, cur, gc.generic); }
             }
             cur = advance_preorder(db, fn_n, cur);
         }
+    }
+    // Calls passing function values change their callers' trees: once the
+    // walk is done.
+    for i in sites.len {
+        let gc = infer_generic_call(db, sites[i], callers[i]);
+        let g = if gc.tmpl >= 0 { gc.tmpl } else { gc.generic };
+        if gc.tmpl >= 0 && gc.fvs.len > 0 && instantiate_fv_call(db, sites[i], callers[i], gc, mt) { made = inc_i32(made); }
+        else if g >= 0 { point_at_generic(db, sites[i], g); }
     }
     return made;
 }

@@ -12,6 +12,7 @@ import model.db;
 import config.loader;
 import frontend.hir;
 import sema.types;
+import sema.blocks;
 
 // A type as goose writes it, `[const] base suffix...`, in the form hiss
 // compares and substitutes: the base a primitive, or a struct or an enum by
@@ -881,6 +882,9 @@ struct CandMatch {
     detail:      u8[..80]     = [],
     vals:        TyText[..16] = [],
     uvals:       TyText[..16] = [],
+    // The type parameters the call's function values take, in order: those
+    // no parameter's type names, which no argument binds (§7.6).
+    fvs: i32[..8] = [],
 }
 
 // Marks a candidate one hiss cannot weigh: why (a category of reasons) and
@@ -1064,26 +1068,55 @@ fn match_candidate(db: const CompilerDb&, fn_n: i32, args: const ArgTy[..32]&, e
     m.detail.clear();
     m.vals.clear();
     m.uvals.clear();
+    m.fvs.clear();
     var names: u8[..64][>..] = [];
     let gflags = gen_param_names(db, fn_n, names);
     var params: i32[>..] = [];
     fn_params(db, fn_n, params);
     guard names.len <= m.vals.cap && args.len <= params.len && args.len >= count_required_params(db, fn_n) else { return; }
-    if extra > 0 {
-        if m.generic { cand_unsure(m, "generic call with a function value or a block argument", ""); }
-        return;
-    }
+    // A function value binds a type parameter, never a concrete function
+    // (goose's TryMatch).
+    guard extra == 0 || m.generic else { return; }
     // A type parameter with a bound takes a function value (§7.6), which
     // this call does not pass; an integer one hiss does not infer.
-    guard (gflags & GEN_PARAM_FLAG_BOUND) == 0 else { return; }
+    guard extra > 0 || (gflags & GEN_PARAM_FLAG_BOUND) == 0 else { return; }
     if (gflags & GEN_PARAM_FLAG_CONST) != 0 { cand_unsure(m, "generic call with an integer generic parameter", ""); return; }
     var bound: bool[..16] = [];
     for g in names.len {
         bound.push(false);
         m.vals.push(TyText { .. });
     }
-    guard bind_typed_args(db, params, names, args, m, bound) && check_all_bound(db, params, names, args, m, bound) else { return; }
+    guard bind_typed_args(db, params, names, args, m, bound) else { return; }
+    guard bind_fn_values(db, params, names, extra, m, bound) && check_all_bound(db, params, names, args, m, bound) else { return; }
     rank_args(db, params, names, args, m);
+}
+
+// The type parameters a call's `extra` function values take (§7.6): those
+// left over, in order, which goose binds to the function values written
+// after the arguments and then to the trailing block. hiss takes for left
+// over a type parameter no parameter's type names; one a parameter names,
+// which no typed argument bound, is check_all_bound's. A count that does
+// not match fails, as in goose.
+fn bind_fn_values(db: const CompilerDb&, params: const i32[>..]&, names: const u8[..64][>..]&, extra: i32, m: CandMatch&, bound: bool[..16]&) -> bool {
+    for g in names.len {
+        guard !bound[g] else { continue; }
+        var one: u8[..64][>..] = [];
+        one.push(names[g]);
+        var named = false;
+        for p in params {
+            let uses, _ = count_name_uses(text_of(db, db.nodes[p].aux_span), one);
+            if uses > 0 { named = true; }
+        }
+        guard !named else { continue; }
+        guard m.fvs.len < m.fvs.cap else { m.fit = FIT_FAIL; return false; }
+        m.fvs.push(g as i32);
+        bound[g] = true;
+    }
+    if m.fvs.len != extra {
+        m.fit = FIT_FAIL;
+        return false;
+    }
+    return true;
 }
 
 // The namespace a symbol is declared in: its qualified name's prefix.
@@ -1162,9 +1195,12 @@ fn call_candidates(db: const CompilerDb&, call_n: i32, caller: i32, out: i32[>..
 // calls instead of a generic one; or why hiss cannot tell, where the call
 // may be generic. All unset: the call is no generic call.
 struct GenericChoice {
-    tmpl:     i32             = -1,
-    texts:    u8[..256][..32] = [],
-    concrete: i32             = -1,
+    tmpl:  i32             = -1,
+    texts: u8[..256][..32] = [],
+    // The type parameters the call's function values take, in order
+    // (bind_fn_values); texts leaves them out.
+    fvs:      i32[..8] = [],
+    concrete: i32      = -1,
     // A generic function of the call's overload set: what a call hiss
     // refuses is pointed at, which keeps its caller out.
     generic: i32       = -1,
@@ -1320,6 +1356,13 @@ fn reads_same_in(db: const CompilerDb&, t: const TyText&, file_id: i32) -> bool 
     return find_symbol_in_file(db, file_id, t.base[..]) == t.sym;
 }
 
+fn fv_param_listed(fvs: const i32[..8]&, g: i32) -> bool {
+    for f in fvs {
+        if f == g { return true; }
+    }
+    return false;
+}
+
 fn push_choice_text(gc: GenericChoice&, t: const TyText&) -> bool {
     var r: u8[..256] = [];
     guard ty_render(t, r) && gc.texts.len < gc.texts.cap else { return false; }
@@ -1338,6 +1381,7 @@ fn choice_texts(db: const CompilerDb&, m: const CandMatch&, gc: GenericChoice&) 
     var names: u8[..64][>..] = [];
     let _ = gen_param_names(db, m.fn_node, names);
     for i in names.len {
+        guard !fv_param_listed(m.fvs, i as i32) else { continue; }
         let t = m.vals[i];
         let nc = name_contexts(db, m.fn_node, names[i][..]);
         let own_const = t.cq || has_sfx(t, "[:]") || has_sfx(t, "&");
@@ -1399,8 +1443,11 @@ fn is_stmt_kind(k: AstKind) -> bool {
 // Whether a function without a written result gives one, which goose takes
 // as its result type (§7.1) and hiss, writing such a function as returning
 // nothing, would lose: a `return` with a value, or a final expression other
-// than a call of a buffer's method or of a function of no result.
-fn body_gives_value(db: const CompilerDb&, fn_n: i32) -> bool {
+// than a call of a buffer's method or of a function of no result. A final
+// call of one of its function values (`fvs`, of its type parameters) is
+// left to the instance, which knows what that value gives (hiss.goose,
+// fv_tail_problem).
+fn body_gives_value(db: const CompilerDb&, fn_n: i32, fvs: const i32[..8]&) -> bool {
     let body = db.nodes[fn_n].last;
     guard body >= 0 && body < db.nodes.len && db.nodes[body].kind == AstKind.Block else { return false; }
     var cur = body;
@@ -1414,11 +1461,24 @@ fn body_gives_value(db: const CompilerDb&, fn_n: i32) -> bool {
     let tk = db.nodes[tail].kind;
     guard tk == AstKind.CallExpr || tk == AstKind.UfcsCallExpr else { return true; }
     if tk == AstKind.UfcsCallExpr && is_buf_ufcs_name(trim_ascii_ws(text_of(db, db.nodes[tail].span))) { return false; }
+    if tk == AstKind.CallExpr && calls_fv_param(db, fn_n, tail, fvs) { return false; }
     let sym = db.nodes[tail].ref_sym;
     guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.FnSym else { return true; }
     let d = db.symbols[sym].decl_node;
     guard d >= 0 && d < db.nodes.len else { return true; }
     return db.nodes[d].ret_count > 0 || trim_ascii_ws(text_of(db, db.nodes[d].aux_span)) != "void";
+}
+
+// Whether a call calls one of function fn_n's function values: the type
+// parameters `fvs`, by name.
+fn calls_fv_param(db: const CompilerDb&, fn_n: i32, call_n: i32, fvs: const i32[..8]&) -> bool {
+    var names: u8[..64][>..] = [];
+    let _ = gen_param_names(db, fn_n, names);
+    let t = trim_ascii_ws(text_of(db, db.nodes[call_n].span));
+    for g in fvs {
+        if g >= 0 && g < names.len && names[g][..] == t { return true; }
+    }
+    return false;
 }
 
 // How the functions of a call's overload set meet it (match_candidate):
@@ -1494,7 +1554,7 @@ fn ranking_problem(db: const CompilerDb&, call_n: i32, rk: const CandRanking&, g
 // the body, a float type argument a destination may narrow.
 fn chosen_problem(db: const CompilerDb&, chosen: const CandMatch&, nodes: const i32[>..]&, gc: GenericChoice&) -> bool {
     let res = trim_ascii_ws(text_of(db, db.nodes[chosen.fn_node].aux_span));
-    if db.nodes[chosen.fn_node].ret_count == 0 && res == "void" && body_gives_value(db, chosen.fn_node) {
+    if db.nodes[chosen.fn_node].ret_count == 0 && res == "void" && body_gives_value(db, chosen.fn_node, chosen.fvs) {
         choice_why(gc, "generic call of a function whose result type goose infers", "");
         return true;
     }
@@ -1556,8 +1616,52 @@ fn infer_generic_call(db: const CompilerDb&, call_n: i32, caller: i32) -> Generi
         return gc;
     }
     guard !chosen_problem(db, rk.chosen, nodes, gc) && choice_texts(db, rk.chosen, gc) else { return gc; }
+    guard extra == 0 || !fv_choice_problem(db, call_n, caller, rk.chosen, extra, gc) else { return gc; }
+    gc.fvs = rk.chosen.fvs;
     gc.tmpl = rk.chosen.fn_node;
     return gc;
+}
+
+// The extra arguments of a call: the function values after its written
+// arguments, then its trailing block (call_arg_nodes counts them).
+fn call_extra_nodes(db: const CompilerDb&, call_n: i32, extra: i32, out: i32[>..]&) {
+    out.clear();
+    let total = count_call_args(db, call_n);
+    var c = db.nodes[call_n].first;
+    for i in total {
+        guard c >= 0 && c < db.nodes.len else { break; }
+        if i >= sub_i32(total, extra) { out.push(c); }
+        c = db.nodes[c].next;
+    }
+}
+
+// Why hiss leaves out a call passing function values (sema/blocks.goose):
+// a note an instance left on it (fv_note), or what the function values
+// are; true with gc.why set.
+fn fv_choice_problem(db: const CompilerDb&, call_n: i32, caller: i32, chosen: const CandMatch&, extra: i32, gc: GenericChoice&) -> bool {
+    let note = fv_note(db, call_n);
+    if note.len > 0 {
+        choice_why(gc, note, "");
+        return true;
+    }
+    var extras: i32[>..] = [];
+    call_extra_nodes(db, call_n, extra, extras);
+    var names: u8[..64][>..] = [];
+    let _ = gen_param_names(db, chosen.fn_node, names);
+    for k in extras.len {
+        let x = extras[k];
+        let fname = names[chosen.fvs[k]][..];
+        let why = if db.nodes[x].kind == AstKind.TrailingBlock {
+            block_call_problem(db, call_n, caller, chosen.fn_node, fname, x)
+        } else {
+            named_fv_problem(db, chosen.fn_node, fname, x)
+        };
+        if why.len > 0 {
+            choice_why(gc, why, "");
+            return true;
+        }
+    }
+    return false;
 }
 
 // Why hiss leaves a call of a generic function as it is, for its caller's
