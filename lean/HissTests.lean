@@ -35,3 +35,15 @@ import HissTests.Gen.Externs
 import HissTests.ExternsProps
 import HissTests.Gen.ArrayResults
 import HissTests.ArrayResultsProps
+import HissTests.Gen.EvaluationOrder
+import HissTests.EvaluationOrderProps
+import HissTests.Gen.LimitedArrays
+import HissTests.LimitedArraysProps
+import HissTests.Gen.FirstResult
+import HissTests.FirstResultProps
+import HissTests.Gen.AbortOrder
+import HissTests.AbortOrderProps
+import HissTests.Gen.Views
+import HissTests.ViewsProps
+import HissTests.Gen.OverlappingSlices
+import HissTests.OverlappingSlicesProps
