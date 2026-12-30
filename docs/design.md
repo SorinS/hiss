@@ -178,7 +178,7 @@ helpers for `--mode debug`:
 | Value `struct`, plain `enum`, scalar `const` | `structure`, `inductive`, `def` | Done |
 | `for`, `match`, aborting `&&`/`||`/`if` | `Hiss.rangeCount`, `match`, monadic lowering | Done |
 | `const u8[:]`, `u8[>..]&`, `u8[>..]` results, scalar `T&`, `const u8[:][:]` | `Array`, `Hiss.{len,get,resizeShrink,resizeFill}`, tuple rebind | Done |
-| `simd`/`inline`, generic fns, `default<T>()`, `StringLit` | Monomorphized `def` (`f__u8_128`), `Array.replicate`, byte `#[...]` | Done |
+| `simd`/`inline`, generic fns (type arguments written or inferred), untyped parameters, `default<T>()`, `StringLit` | Monomorphized `def` (`f__u8_128`, `add__u8`), `Array.replicate`, byte `#[...]` | Done |
 | Recursion, overloads, tagged `enum`, tail `match` | `def` with `termination_by` (decreasing recursion), else `partial def`; param-type mangling, `inductive` fields | Done |
 | Counted `while` loops | `for` over `Hiss.trips` (a counted range), else `let rec` with `termination_by` | Done |
 | Block-scoped `defer`, recursive lvalues, `f32`/`f64` | Watermarked LIFO defer, nested updates, `Float32`/`Float` | Done |
@@ -355,7 +355,59 @@ their own proof suites (`goose-wing/lean/WingProofs` and
 (depth cap 16) over `GenericParam`/`GenericArg` ranges before typechecking,
 substituting `default<T>()` to concrete array types (`default<u8[128]>()`) and
 recording canonical mangled names (`encode_blocks__u8_128`,
-`decode_blocks__u8_64`). `sema/types.goose` keeps binary arithmetic at operand
+`decode_blocks__u8_64`). An instance is told apart by its template and its
+type arguments as texts, not by its mangled name (`u8[4]` and `u8[..4]`
+mangle alike); a name another instance, or a concrete overload's type
+overload name, has takes a number (`len_of__u8_4_2`). A call with type
+arguments instantiates the generic function of its overload set as goose
+looks it up (§11.1), the one with as many type parameters that takes the
+arguments; where there are several, or one with more (goose infers the
+rest), the call is left to the caller's skip.
+
+Calls that write no type arguments are instantiated after typechecking,
+round by round, each round typed again (an instance's own calls, and the
+calls of instances, type the next). `sema/generics.goose` decides each call
+as goose does (§7.1, §7.7):
+
+- The overload set is the one goose looks the name up in (§11.1): a
+  qualified name's namespace, for `x.f()` the namespace of `x`'s struct or
+  enum where it declares `f`, else the calling function's namespace, then
+  the global one. Sets never merge.
+- A candidate binds its type parameters from the typed arguments, in order;
+  a constant then adapts to the type they gave (`add(200, x)` with `x: u8`
+  is the u8 instance). A parameter's type may mention a type parameter as
+  `T`, `T&`, `const T&`, `T[:]`, `const T[:]`, `T[N]` or `T[..N]`: a bare T
+  takes the argument's own type (a reference stays one), `T&` the storage an
+  lvalue is or what a reference refers to, `T[:]` the elements of a slice or
+  of an array viewed whole. An untyped parameter takes its argument's type.
+- Candidates rank as goose's TryMatch ranks them: a concrete exact match,
+  then a generic exact one, then a coercion (widening, an array viewed as a
+  slice, a literal's fit, an f32 converted to an f64); a reference meets a
+  value parameter as its pointee. One best is the call; a tie is no call
+  goose accepts.
+- The type arguments are written into the template's types by their
+  canonical texts (`bignum::Aes`, sizes as numbers), and the instance is
+  appended to the template's module, whose namespace its names resolve in.
+
+What hiss cannot be sure goose binds the same way it refuses, and the
+caller is skipped with the reason ("generic call whose type argument only a
+literal gives: store (T)"): a type parameter only a literal binds (a literal
+parameter, §7.7); two arguments binding one to two types; a function value
+or a block argument; an integer generic parameter; a parameter type that
+mentions one otherwise (a generic struct's instance); an argument whose type
+hiss does not infer; a non-fixed variable passed to an untyped parameter,
+which binds it by reference (§4.1); a function whose result type goose
+infers from its body; an overload set hiss does not rank (an integer meeting
+a float, a coercion it does not model); a float type argument an f32
+destination may narrow (a call meeting a bare `T` the function returns,
+§7.7's floating computation context); a type argument the template's file
+would read as another type. A refused call keeps pointing at the generic
+function, so that hiss's own overload pick does not take a concrete one goose
+does not call. The byte-buffer specialization of a single `B&` parameter
+applies only to a generic function no call instantiated. A generic function
+is written only as its instances, under their own names, so it is no
+overload of its name's concrete functions: `fetch` beside `fetch<S>` (the
+same parameters and a function value) keeps its name and is not skipped. `sema/types.goose` keeps binary arithmetic at operand
 width before applying implicit widening (`b - '0'` wraps at `u8` before widening
 to `UInt32`), skips `buf.cap` on growable buffers, allows returning non-aliasing
 `const` input slices alongside mutable buffer params, and types implicit tail

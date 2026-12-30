@@ -9,6 +9,7 @@ import std;
 import model.db;
 import config.loader;
 import sema.types;
+import sema.generics;
 
 struct FnPlan {
     fn_node:          i32       = -1,
@@ -1131,6 +1132,10 @@ fn find_plan_by_node(db: const CompilerDb&, st: const AnalysisState&, node_id: i
         let pidx = st.sym_to_plan[sym];
         if pidx >= 0 && pidx < st.plans.len {
             let p_node = st.plans[pidx].fn_node;
+            // A call left pointing at a generic function (no instance took
+            // it, sema/generics.goose) is a call of that function, whatever
+            // other overloads its name has.
+            if is_generic_template(db, p_node) { return pidx; }
             if fn_accepts_argc(db, p_node, count_call_args(db, node_id)) && !st.plans[pidx].mangle_types {
                 return pidx;
             }
@@ -2667,6 +2672,14 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
     let callee_idx = find_plan_by_node(db, st, node_id);
     if callee_idx < 0 && calls_type_overload(db, st, node_id) {
         mark_skip_callee(st.plans[plan_idx], "overload the argument types do not pick: ", name, sp);
+        return;
+    }
+    // A call of a generic function that no instance took (sema/generics.goose
+    // says why): written as a call of the template, which is no definition.
+    if callee_idx >= 0 && is_generic_template(db, st.plans[callee_idx].fn_node) {
+        var why: u8[..256] = [];
+        generic_call_problem(db, node_id, st.plans[plan_idx].fn_node, why);
+        mark_skip(st.plans[plan_idx], why[..], sp);
         return;
     }
     if is_builtin_extern_callee(db, st, node_id, callee_idx) && check_scalar_builtin_call(db, node_id) {
@@ -6250,6 +6263,9 @@ fn plan_matches_type_overload(
     guard j >= 0 && j != i && j < st.plans.len else { return false; }
     let n_i = st.plans[i].fn_node;
     let n_j = st.plans[j].fn_node;
+    // A generic function is written only as its instances, under their
+    // own names: no overload of its name to tell apart.
+    guard !is_generic_template(db, n_i) && !is_generic_template(db, n_j) else { return false; }
     guard trim_ascii_ws(text_of(db, db.nodes[n_j].span)) == ni else { return false; }
     guard effective_fn_ns(db, n_j, st.plans[j].file_id) == nsi else { return false; }
     return count_fn_params(db, n_j) == ai && !fn_param_types_equal(db, n_i, n_j);
@@ -6346,12 +6362,17 @@ fn mark_overloads(db: const CompilerDb&, st: AnalysisState&) {
     for i in st.plans.len {
         if !st.plans[i].selected { continue; }
         let n_i = st.plans[i].fn_node;
+        // A generic function is written only as its instances: it takes no
+        // name an overload of it has (`fetch` beside `fetch<S>`, which takes
+        // a function value besides the same parameters).
+        if is_generic_template(db, n_i) { continue; }
         let ni = trim_ascii_ws(text_of(db, db.nodes[n_i].span));
         let nsi = effective_fn_ns(db, n_i, st.plans[i].file_id);
         let ai = count_fn_params(db, n_i);
         for j in st.plans.len {
             if i == j || !st.plans[j].selected { continue; }
             let n_j = st.plans[j].fn_node;
+            if is_generic_template(db, n_j) { continue; }
             let nj = trim_ascii_ws(text_of(db, db.nodes[n_j].span));
             let nsj = effective_fn_ns(db, n_j, st.plans[j].file_id);
             if ni == nj && nsi == nsj {
