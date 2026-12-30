@@ -15,6 +15,7 @@ import frontend.imports;
 import frontend.hir;
 import sema.types;
 import sema.aborts;
+import sema.generics;
 import emit.lean_fmt;
 import emit.lean_ctrl;
 import emit.lean;
@@ -338,7 +339,7 @@ fn mono_name_taken(db: const CompilerDb&, mt: const MonoTables&, tmpl: i32, name
     for i in db.symbols.len {
         guard db.symbols[i].kind == SymKind.FnSym && trim_ascii_ws(text_of(db, db.symbols[i].name_span)) == bare else { continue; }
         let d = db.symbols[i].decl_node;
-        guard d >= 0 && d < db.nodes.len && db.nodes[d].kind == AstKind.FnDecl && db.nodes[d].gen_count == 0 else { continue; }
+        guard d >= 0 && d < db.nodes.len && db.nodes[d].kind == AstKind.FnDecl && !is_generic_template(db, d) else { continue; }
         var on: u8[..128] = [];
         type_overload_name(db, d, on);
         if on[..] == name { return true; }
@@ -362,12 +363,41 @@ fn unique_mono_name(db: const CompilerDb&, mt: const MonoTables&, tmpl: i32, tex
     }
 }
 
-// Points a call at the instance of tmpl at type arguments `texts`, made now
-// where there is none. False where the template has `limit` instances
-// already: then, if `diag`, a diagnostic says so.
-fn use_instance(db: CompilerDb&, call_n: i32, tmpl: i32, texts: const u8[..128][>..]&, mt: MonoTables&, limit: i32, diag: bool) -> bool {
+// An untyped parameter of an instance takes its argument's type (goose_spec.md
+// §7.1): the instance's untyped parameters, in order, get `utexts`.
+fn type_untyped_params(db: CompilerDb&, clone_id: i32, utexts: const u8[..128][>..]&) {
+    var ui: i64 = 0;
+    var p = db.nodes[clone_id].first;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len && ui < utexts.len else { break; }
+        let sp = db.nodes[p].aux_span;
+        if db.nodes[p].kind == AstKind.ParamDecl && trim_ascii_ws(text_of(db, sp)).len == 0 {
+            db.nodes[p].aux_span = put_text_at(db, utexts[ui][..], db.nodes[p].span.file_id, db.nodes[p].span.line, db.nodes[p].span.col);
+            ui = inc_i64(ui);
+        }
+        p = db.nodes[p].next;
+    }
+}
+
+// Points a call at instance (texts, utexts) of tmpl, made now where there is
+// none; its names resolved as a function's are (process_fn_decl). False
+// where the template has `limit` instances already: then, if `diag`, a
+// diagnostic says so.
+fn use_instance(
+    db:     CompilerDb&,
+    call_n: i32,
+    tmpl:   i32,
+    texts:  const u8[..128][>..]&,
+    utexts: const u8[..128][>..]&,
+    mt:     MonoTables&,
+    limit:  i32,
+    diag:   bool,
+) -> bool {
+    var all: u8[..128][>..] = [];
+    for t in texts { all.push(t); }
+    for t in utexts { all.push(t); }
     var key: u8[..640] = [];
-    guard mono_key_of(tmpl, texts, key) else { return false; }
+    guard mono_key_of(tmpl, all, key) else { return false; }
     let existing = find_mono_text(mt.keys, key[..]);
     var mname: u8[..128] = [];
     var sym:   i32       = -1;
@@ -381,9 +411,11 @@ fn use_instance(db: CompilerDb&, call_n: i32, tmpl: i32, texts: const u8[..128][
         }
         var pnames: u8[..64][>..] = [];
         collect_gen_param_names(db, tmpl, pnames);
-        unique_mono_name(db, mt, tmpl, texts, mname);
+        unique_mono_name(db, mt, tmpl, all, mname);
         let cid, csym = register_mono_clone(db, tmpl, mname[..], pnames, texts);
         guard cid >= 0 else { return false; }
+        type_untyped_params(db, cid, utexts);
+        process_fn_decl(db, cid, false);
         mt.keys.push(key);
         mt.names.push(mname);
         mt.nodes.push(cid);
@@ -482,7 +514,8 @@ fn specialize_call_site(db: CompilerDb&, call_n: i32, mt: MonoTables&) {
     collect_gen_param_names(db, tmpl_fn, pnames);
     collect_gen_arg_texts(db, call_n, atexts);
     guard pnames.len > 0 && pnames.len == atexts.len else { return; }
-    let _ = use_instance(db, call_n, tmpl_fn, atexts, mt, 16, true);
+    var none: u8[..128][>..] = [];
+    let _ = use_instance(db, call_n, tmpl_fn, atexts, none, mt, 16, true);
 }
 
 fn try_specialize_single_byte_buf_fn(db: CompilerDb&, fn_n: i32) -> bool {
@@ -545,27 +578,31 @@ fn try_specialize_single_byte_buf_fn(db: CompilerDb&, fn_n: i32) -> bool {
     return true;
 }
 
-fn monomorphize_generics(db: CompilerDb&, mono_templates: i32[>..]&, mono_nodes: i32[>..]&) {
-    var keys:  u8[..640][>..] = [];
-    var names: u8[..128][>..] = [];
-    var syms:  i32[>..]       = [];
-    var mt = MonoTables { templates: mono_templates, nodes: mono_nodes, keys: keys, names: names, syms: syms };
+// The functions without type parameters of every module, in order: what
+// the calls instantiating generic functions are looked for in.
+fn plain_fns(db: const CompilerDb&, out: i32[>..]&, typed_only: bool) {
+    out.clear();
+    for fi in db.files.len {
+        let mod_id = db.files[fi].root_node;
+        guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
+        var cur = db.nodes[mod_id].first;
+        for step in db.nodes.len {
+            guard cur >= 0 && cur < db.nodes.len else { break; }
+            if db.nodes[cur].kind == AstKind.FnDecl && db.nodes[cur].gen_count == 0 && (!typed_only || !is_generic_template(db, cur)) {
+                out.push(cur);
+            }
+            cur = db.nodes[cur].next;
+        }
+    }
+}
+
+// Instantiates the generic functions that calls with type arguments call,
+// round by round: an instance may call another.
+fn monomorphize_explicit(db: CompilerDb&, mt: MonoTables&) {
     var fns: i32[>..] = [];
     for round in 16 {
-        let before = mono_nodes.len;
-        fns.clear();
-        for fi in db.files.len {
-            let mod_id = db.files[fi].root_node;
-            guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
-            var cur = db.nodes[mod_id].first;
-            for step in db.nodes.len {
-                guard cur >= 0 && cur < db.nodes.len else { break; }
-                if db.nodes[cur].kind == AstKind.FnDecl && db.nodes[cur].gen_count == 0 {
-                    fns.push(cur);
-                }
-                cur = db.nodes[cur].next;
-            }
-        }
+        let before = mt.nodes.len;
+        plain_fns(db, fns, false);
         for fn_n in fns {
             var cur = fn_n;
             for step in db.nodes.len {
@@ -577,22 +614,131 @@ fn monomorphize_generics(db: CompilerDb&, mono_templates: i32[>..]&, mono_nodes:
                 cur = advance_preorder(db, fn_n, cur);
             }
         }
-        if mono_nodes.len == before { break; }
+        if mt.nodes.len == before { break; }
     }
+}
+
+// The names of the generic functions, by hash: a call by another name is
+// no generic call.
+fn generic_fn_names(db: const CompilerDb&, out: dictionary<u64, i32>&) {
     for fi in db.files.len {
         let mod_id = db.files[fi].root_node;
         guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
         var cur = db.nodes[mod_id].first;
         for step in db.nodes.len {
             guard cur >= 0 && cur < db.nodes.len else { break; }
-            if db.nodes[cur].kind == AstKind.FnDecl && db.nodes[cur].gen_count == 1 {
-                if !i32_in_slice(mono_templates[..], cur) {
-                    let _ = try_specialize_single_byte_buf_fn(db, cur);
-                }
+            if db.nodes[cur].kind == AstKind.FnDecl && is_generic_template(db, cur) {
+                out.insert(hash(strip_ns_prefix(text_of(db, db.nodes[cur].span))), 1);
             }
             cur = db.nodes[cur].next;
         }
     }
+}
+
+// The instance a decided call calls (infer_generic_call): its type
+// arguments, then its untyped parameters' types.
+fn instantiate_choice(db: CompilerDb&, call_n: i32, gc: const GenericChoice&, mt: MonoTables&) -> bool {
+    let ng: i64 = db.nodes[gc.tmpl].gen_count;
+    var texts:  u8[..128][>..] = [];
+    var utexts: u8[..128][>..] = [];
+    for i in gc.texts.len {
+        var b: u8[..128] = [];
+        guard copy_bounded_str_checked(b, gc.texts[i][..]) else { return false; }
+        if i < ng { texts.push(b); } else { utexts.push(b); }
+    }
+    return use_instance(db, call_n, gc.tmpl, texts, utexts, mt, 64, false);
+}
+
+// Where goose calls a concrete overload, not the generic one hiss's name
+// lookup found, the call is pointed at it.
+fn point_at_concrete(db: CompilerDb&, call_n: i32, concrete: i32) {
+    let s = db.nodes[call_n].ref_sym;
+    guard s >= 0 && s < db.symbols.len && db.symbols[s].kind == SymKind.FnSym && is_generic_template(db, db.symbols[s].decl_node) else { return; }
+    db.nodes[call_n].ref_sym = db.nodes[concrete].ref_sym;
+}
+
+// A call that may be generic and that hiss refuses is pointed at a generic
+// function of its overload set: its caller is skipped, with the reason
+// (check_call_node), where hiss's own overload pick might have taken a
+// concrete function goose does not call.
+fn point_at_generic(db: CompilerDb&, call_n: i32, generic: i32) {
+    let sym = db.nodes[generic].ref_sym;
+    if sym >= 0 && sym < db.symbols.len { db.nodes[call_n].ref_sym = sym; }
+}
+
+// One round of instantiating the generic functions that calls without type
+// arguments call (sema/generics.goose decides each call), in every function
+// but a generic one. How many calls it pointed at an instance.
+fn infer_round(db: CompilerDb&, mt: MonoTables&) -> i32 {
+    var names = dictionary<u64, i32> {};
+    generic_fn_names(db, names);
+    var fns: i32[>..] = [];
+    plain_fns(db, fns, true);
+    var made: i32 = 0;
+    for fn_n in fns {
+        var cur = fn_n;
+        for step in db.nodes.len {
+            guard cur >= 0 && cur < db.nodes.len else { break; }
+            let k = db.nodes[cur].kind;
+            let named = names.get(hash(strip_ns_prefix(text_of(db, db.nodes[cur].span)))) != null;
+            if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && db.nodes[cur].gen_count == 0 && named {
+                let gc = infer_generic_call(db, cur, fn_n);
+                if gc.tmpl >= 0 && instantiate_choice(db, cur, gc, mt) { made = inc_i32(made); }
+                else if gc.concrete >= 0 { point_at_concrete(db, cur, gc.concrete); }
+                else if gc.why.len > 0 { point_at_generic(db, cur, gc.generic); }
+            }
+            cur = advance_preorder(db, fn_n, cur);
+        }
+    }
+    return made;
+}
+
+// The generic functions no call instantiated, as far as the byte buffer
+// specialization takes them (try_specialize_single_byte_buf_fn). True if
+// it took one.
+fn specialize_byte_buf_templates(db: CompilerDb&, mt: const MonoTables&) -> bool {
+    var changed = false;
+    for fi in db.files.len {
+        let mod_id = db.files[fi].root_node;
+        guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
+        var cur = db.nodes[mod_id].first;
+        for step in db.nodes.len {
+            guard cur >= 0 && cur < db.nodes.len else { break; }
+            if db.nodes[cur].kind == AstKind.FnDecl && db.nodes[cur].gen_count == 1 && !i32_in_slice(mt.templates[..], cur) {
+                if try_specialize_single_byte_buf_fn(db, cur) { changed = true; }
+            }
+            cur = db.nodes[cur].next;
+        }
+    }
+    return changed;
+}
+
+// Instantiates the generic functions the program calls, and types every
+// function: first those calls with type arguments call, then those whose
+// type arguments goose infers from the arguments, round by round, each
+// typed again (an instance's calls, and calls of instances, type the
+// next). What none instantiated, the byte buffer specialization may take.
+fn monomorphize_generics(db: CompilerDb&, mono_templates: i32[>..]&, mono_nodes: i32[>..]&) {
+    var keys:  u8[..640][>..] = [];
+    var names: u8[..128][>..] = [];
+    var syms:  i32[>..]       = [];
+    var mt = MonoTables { templates: mono_templates, nodes: mono_nodes, keys: keys, names: names, syms: syms };
+    monomorphize_explicit(db, mt);
+    type_check_all_functions(db);
+    for round in 16 {
+        guard infer_round(db, mt) > 0 else { break; }
+        monomorphize_explicit(db, mt);
+        retype_all_functions(db);
+    }
+    if specialize_byte_buf_templates(db, mt) { retype_all_functions(db); }
+}
+
+// Types every function again, as the first time: the coercions an earlier
+// pass marked against what a call meant then are dropped first (a call
+// pointed at an instance since takes its arguments at other types).
+fn retype_all_functions(db: CompilerDb&) {
+    for i in db.nodes.len { db.nodes[i].coerce_ty = TyKind.Unknown; }
+    type_check_all_functions(db);
 }
 
 fn is_import_diag_msg(msg: const u8[:]) -> bool {
@@ -653,7 +799,6 @@ fn prepare_and_analyze_db(
     var mono_templates: i32[>..] = [];
     var mono_nodes:     i32[>..] = [];
     monomorphize_generics(cdb, mono_templates, mono_nodes);
-    type_check_all_functions(cdb);
     analyze_functions_mono(cdb, st, opts.fn_filter[..], mono_templates[..], mono_nodes[..]);
     settle_emit_skips(cdb, st);
     return !config_has_overflow(cfg);

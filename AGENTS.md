@@ -16,6 +16,7 @@ semantics (`docs/goose_spec.md` §6.2, §6.3, §10.4) are default, with opt-in
 | `frontend/hir.goose` | Symbol registration, cast target classification, function metadata |
 | `sema/types.goose` | Type inference, §6.1 unification, and §6.3 implicit integer widening (`coerce_ty`) |
 | `sema/aborts.goose` | Validator, `--fn` closure, cycle check, may-abort fixpoint, topo sort |
+| `sema/generics.goose` | Type arguments of generic calls that write none, inferred as goose does (§7.1, §7.7), or why not |
 | `emit/lean_fmt.goose` | Types, operators, debug helpers, literals, `«keyword»` mangling, namespaces |
 | `emit/lean_ctrl.goose` | Inline expression emitter and monadic short-circuit/conditional lowering |
 | `emit/lean.goose` | Deterministic Lean 4 module emitter (`inductive`, `structure`, `def`, `for`, `match`, mut-refs) |
