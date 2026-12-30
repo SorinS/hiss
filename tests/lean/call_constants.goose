@@ -9,8 +9,9 @@
 // CHECK: named_call_const_ok
 // CHECK: nested_call_const_ok
 // CHECK: widened_ok
-// CHECK: abort_skip_ok
-// CHECK: abort_decl_ok
+// CHECK: aborting_init_ok
+// CHECK: always_aborting_init_ok
+// CHECK: fit_init_ok
 // CHECK: skipped_fn_skip_ok
 // CHECK: several_results_skip_ok
 // CHECK: ref_param_skip_ok
@@ -108,13 +109,19 @@ fn main() {
     // Widened, as goose widens (§6.3).
     check_emit("fn s() -> i32 { return 7; } let W: i64 = s();", "def W : Int64 := (Hiss.cast (s) : Int64)", "widened_ok");
 
-    // Left out, the function naming it skipped: a call that may abort.
-    check_skip(
+    // A call that may abort: the initializer's value, or the type's default
+    // where it aborts, which ends the program before main.
+    check_emit(
         "fn r(n: i64) -> i64 { return 100 / n; } let R: i64 = r(4); fn g() -> i64 { return R; }",
-        "constant R: initializer: call to r, which may abort (in g)",
-        "abort_skip_ok",
+        "def R : Int64 :=\n  match (show Res (Int64) from do\n    return (← r 4)) with\n  | .ok v => v\n  | .error _ => default\n\ndef g : Int64 := Id.run do\n  return R",
+        "aborting_init_ok",
     );
-    check_skip("fn r(n: i64) -> i64 { return 100 / n; } let R: i64 = r(4);", "initializer: call to r, which may abort (in let R)", "abort_decl_ok");
+    check_emit("fn r(n: i64) -> i64 { return 100 / n; } let Z: i64 = r(0);", "  match (show Res (Int64) from do\n    return (← r 0)) with", "always_aborting_init_ok");
+    check_emit(
+        "fn put(b: u8[..2]) -> i64 { return b.len; } let P: i64 = put(\"abc\");",
+        "    return put (← Hiss.toBounded ((#[97, 98, 99] : Array UInt8)) 2)) with",
+        "fit_init_ok",
+    );
     // A function hiss skips; several results; a reference parameter written.
     check_skip(
         "fn p() -> i64 { var xs: dictionary<i64, i64> = dictionary<i64, i64> {}; return xs.len; } let P: i64 = p();",
@@ -142,13 +149,13 @@ fn main() {
     check_skip_opts("fn pr() -> i64 { print(1); return 1; } let Q: i64 = pr();", "initializer: call to pr, which does I/O (in let Q)", "io_skip_ok", io);
     // A constant naming one left out is left out, naming it.
     check_skip(
-        "fn r(n: i64) -> i64 { return 100 / n; } let R: i64 = r(4); let S: i64 = R + 1; fn g() -> i64 { return S; }",
-        "constant S: initializer: constant R: initializer: call to r, which may abort (in g)",
+        "fn r(n: i64) -> i64 { print(n); return n; } let R: i64 = r(4); let S: i64 = R + 1; fn g() -> i64 { return S; }",
+        "constant S: initializer: constant R: initializer: call to r, which hiss skips (in g)",
         "named_left_skip_ok",
     );
     check_skip(
-        "fn r(n: i64) -> i64 { return 100 / n; } let R: i64 = r(4); let S: i64 = R + 1;",
-        "initializer: constant R: initializer: call to r, which may abort (in let S)",
+        "fn r(n: i64) -> i64 { print(n); return n; } let R: i64 = r(4); let S: i64 = R + 1;",
+        "initializer: constant R: initializer: call to r, which hiss skips (in let S)",
         "named_left_decl_ok",
     );
 }

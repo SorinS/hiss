@@ -3445,18 +3445,35 @@ fn write_const_decl(
             return true;
         }
     }
-    var head: u8[>..] = [];
-    head.append("def ");
-    write_lean_sym_ident(db, sym_id, sym_has_emitted_ns_collision(db, st, sym_id), head);
-    head.append(" : ");
-    if raw_ty.len > 0 { write_lean_type_sym(db, st, sym.type_span.file_id, raw_ty, head); }
-    else if (db.nodes[rhs].flags & ARRAY_LIT_FLAG_SELF_TY) != 0 { write_own_array_lean_type(db, st, rhs, head); }
-    else if !write_untyped_const_type(db, st, sym_id, rhs, head) && !write_call_result_type(db, st, rhs, head) { return false; }
-    out.append(head[..]);
-    out.append(" := ");
+    var ty: u8[>..] = [];
+    if raw_ty.len > 0 { write_lean_type_sym(db, st, sym.type_span.file_id, raw_ty, ty); }
+    else if (db.nodes[rhs].flags & ARRAY_LIT_FLAG_SELF_TY) != 0 { write_own_array_lean_type(db, st, rhs, ty); }
+    else if !write_untyped_const_type(db, st, sym_id, rhs, ty) && !write_call_result_type(db, st, rhs, ty) { return false; }
+    out.append("def ");
+    write_lean_sym_ident(db, sym_id, sym_has_emitted_ns_collision(db, st, sym_id), out);
+    out.append(" : ");
+    out.append(ty[..]);
+    out.append(" :=");
+    if (sym.sym_flags & SYM_FLAG_CONST_CALL) != 0 && call_init_may_abort(db, st, rhs, 0) {
+        write_aborting_init(db, st, ty[..], rhs, out);
+        return true;
+    }
+    out.append(" ");
     write_inline_expr(db, st, rhs, out, false);
     out.append("\n\n");
     return true;
+}
+
+// The value of a call constant whose initializer may abort
+// (call_init_may_abort): the initializer's where it does not, the type's
+// default where it does. Goose ends the program there, before main, so no
+// run of a function reads the constant then (sema call_const_problem).
+fn write_aborting_init(db: const CompilerDb&, st: const AnalysisState&, ty: const u8[:], rhs: i32, out: u8[>..]&) {
+    out.append("\n  match (show Res (");
+    out.append(ty);
+    out.append(") from do\n    return ");
+    write_inline_expr(db, st, rhs, out, false);
+    out.append(") with\n  | .ok v => v\n  | .error _ => default\n\n");
 }
 
 fn count_child_nodes(db: const CompilerDb&, node_id: i32) -> i32 {

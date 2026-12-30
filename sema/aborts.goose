@@ -3263,7 +3263,7 @@ recursive fn const_is_early(db: const CompilerDb&, sym: i32, depth: i32) -> bool
 // analyzed (SYM_FLAG_CONST_*): whether hiss declares it, and whether before
 // or after the module's types. A call constant (SYM_FLAG_CONST_CALL), whose
 // initializer calls a function, is declared until settle_call_consts finds
-// a call that is no pure def; it and the constants that name one
+// a call call_const_problem refuses; it and the constants that name one
 // (SYM_FLAG_CONST_DEFER) are declared among the functions.
 fn classify_consts(db: CompilerDb&, debug: bool) {
     var stack: i32[..32] = [];
@@ -3395,16 +3395,59 @@ fn record_ident_const(db: const CompilerDb&, st: AnalysisState&, file_id: i32, t
 // Goose runs the initializer once, before main, after the globals declared
 // before it (goose_spec.md §11.1), and a program that names a global before
 // its initializer has run does not compile; an initializer that aborts ends
-// the program there, with no value. So each function called must be one
-// hiss writes as a pure def: not skipped, unable to abort, without I/O,
-// writing no reference parameter, with one result the constant's type takes
-// as it is, reading no global variable (whose value then depends on the
-// initializers before), and out of any call cycle (the constant is written
-// after it). Why not, in `why`; false if it is. `full` adds what is known
-// only once the analysis settled: call cycles and global variables.
+// the program there, before main. With no input and no global variable it
+// reads, the initializer computes the same each run: it never aborts, and
+// the def has its value, or it always aborts, and no function of the
+// program ever runs, to read the def (written then to fall back on the
+// type's default, call_init_may_abort). So each function called must be
+// one hiss translates: not skipped, without I/O, writing no reference
+// parameter, with one result the constant's type takes as it is, reading
+// no global variable, and out of any call cycle (the constant is written
+// after it); one that may abort needs a type with a Lean default. Why not,
+// in `why`; false if it is. `full` adds what is known only once the
+// analysis settled: call cycles and global variables.
 recursive fn call_const_problem(db: const CompilerDb&, st: const AnalysisState&, sym: i32, why: u8[..256]&, full: bool, depth: i32) -> bool {
     guard depth < 16 else { why.clear(); reason_push(why, "constants nested too deep"); return true; }
-    return call_init_problem(db, st, sym, const_rhs(db, sym), why, full, depth, 0);
+    let rhs = const_rhs(db, sym);
+    if call_init_problem(db, st, sym, rhs, why, full, depth, 0) { return true; }
+    if call_init_may_abort(db, st, rhs, 0) && !const_value_has_default(db, sym) {
+        let _ = init_reason(db, why, "", rhs, ", which may abort, of a type with no Lean default");
+        return true;
+    }
+    return false;
+}
+
+// Whether a call constant's initializer may abort: a function it calls may
+// (FnPlan.may_abort), or an argument must fit a limited parameter. Its def
+// then takes the value of the initializer that does not abort, and the
+// type's default where it would: no run of the program reads it then
+// (call_const_problem).
+recursive fn call_init_may_abort(db: const CompilerDb&, st: const AnalysisState&, node: i32, depth: i32) -> bool {
+    guard node >= 0 && node < db.nodes.len && depth < 64 else { return false; }
+    let k = db.nodes[node].kind;
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        let p = find_plan_by_node(db, st, node);
+        if (p >= 0 && st.plans[p].may_abort) || call_needs_fit(db, st, node) { return true; }
+    }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if call_init_may_abort(db, st, child, inc_i32(depth)) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
+// Whether the Lean type of a constant's value has a default (`Inhabited`):
+// a scalar, an array, a structure or an inductive hiss declares (each
+// derives Inhabited).
+fn const_value_has_default(db: const CompilerDb&, sym: i32) -> bool {
+    let td = const_value_desc(db, sym);
+    guard !td.is_ref else { return false; }
+    let k = td.kind;
+    if k == TyKind.IntLit || k == TyKind.Bool || is_int_ty(k) || is_float_ty(k) { return true; }
+    if k == TyKind.ByteSlice || k == TyKind.ByteBuf || k == TyKind.Slice { return true; }
+    return (k == TyKind.Struct || k == TyKind.Enum) && td.sym_id >= 0;
 }
 
 recursive fn call_init_problem(
@@ -3451,7 +3494,6 @@ fn const_call_problem(db: const CompilerDb&, st: const AnalysisState&, sym: i32,
     }
     if !plan.selected || plan.skipped { return init_reason(db, why, "call to ", call, ", which hiss skips") >= 0; }
     if plan.uses_io { return init_reason(db, why, "call to ", call, ", which does I/O") >= 0; }
-    if plan.may_abort || call_needs_fit(db, st, call) { return init_reason(db, why, "call to ", call, ", which may abort") >= 0; }
     if plan.mut_ref_count > 0 { return init_reason(db, why, "call to ", call, ", which writes a reference parameter") >= 0; }
     if decl_result_count(db, f) != 1 { return init_reason(db, why, "call to ", call, ", which has no single result") >= 0; }
     if call == const_rhs(db, sym) && !const_call_type_fits(db, sym, f) {
@@ -3540,8 +3582,8 @@ fn plan_reaches_globals(db: const CompilerDb&, st: const AnalysisState&, root: i
     return false;
 }
 
-// Leaves out each call constant whose calls are no pure defs, now that the
-// functions are analyzed (call_const_problem), and each constant naming one
+// Leaves out each call constant with a call that call_const_problem
+// refuses, once the functions are analyzed, and each constant naming one
 // left out; true if it left any out, whose users are then skipped by
 // another round of the analysis (prepare_and_analyze_db).
 fn settle_call_consts(db: CompilerDb&, st: const AnalysisState&) -> bool {
@@ -3604,7 +3646,7 @@ recursive fn select_init_callees(db: const CompilerDb&, st: AnalysisState&, node
 // The functions a call constant's initializer calls, itself or through the
 // constants it names, as callees of the function naming the constant `via`
 // (callee_via): that function needs them written before the constant, and
-// is skipped where one is no pure def (propagate_one_round).
+// is skipped where call_const_problem refuses one (propagate_one_round).
 recursive fn record_const_callees(db: const CompilerDb&, st: AnalysisState&, via: i32, node: i32, depth: i32) {
     guard node >= 0 && node < db.nodes.len && depth < 64 else { return; }
     let k = db.nodes[node].kind;
@@ -5952,7 +5994,7 @@ fn mark_skip_const(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan
 }
 
 // Why hiss does not declare a constant: for a call constant settle_call_consts
-// left out, or one naming such, which call is no pure def
+// left out, or one naming such, which call it refuses
 // (call_const_problem); else what const_problem says.
 fn const_left_reason(db: const CompilerDb&, st: const AnalysisState&, sym: i32, why: u8[..256]&) {
     let fl = db.symbols[sym].sym_flags;
@@ -6658,7 +6700,7 @@ fn propagate_one_round(db: const CompilerDb&, st: AnalysisState&) -> bool {
 }
 
 // Skips the function at `i`, which names the call constant `via`, where a
-// call of the constant's initializer is no pure def (call_const_problem).
+// call of the constant's initializer is refused (call_const_problem).
 fn mark_skip_const_call(db: const CompilerDb&, st: AnalysisState&, i: i32, via: i32) -> bool {
     var inner: u8[..256] = [];
     guard call_const_problem(db, st, via, inner, false, 0) else { return false; }
