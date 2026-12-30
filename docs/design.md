@@ -222,10 +222,12 @@ assignment reads each element on the way, and then the old value, which
 checks them); and writes the new value back from the place up to its
 variable, with `Hiss.set` for an element and `{ s with f := v }` for a field,
 reading the arrays and structs on the way as the right-hand side left them,
-so that what it wrote elsewhere in them stays. A growable or limited array on
-the way that the right-hand side writes skips the function, as it does for an
-element assignment, and so does a place reached through a reference or slice
-binding, a parameter taken by value, or a slice held in a local's field.
+so that what it wrote elsewhere in them stays. An element assignment whose
+array is reached through an element (`xs[i].ys[j] = v`) is written so too. A
+growable or limited array on the way that the right-hand side writes skips the
+function, as it does for an element assignment, and so does a place reached
+through a reference or slice binding, a parameter taken by value, or a slice
+held in a local's field.
 
 A `for` over an array iterates it in place (§6.5): each element is read at
 its iteration, and a resizable or limited array's length before each

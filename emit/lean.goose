@@ -1508,7 +1508,7 @@ fn write_assign_stmt(
         write_view_binding(db, st, ec, node_id, lhs, false, depth, out);
         return;
     }
-    if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 && op == TOK_ASSIGN {
+    if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 && op == TOK_ASSIGN && !index_assign_base_has_index(db, node_id) {
         write_index_assign_stmt(db, st, ec, node_id, depth, out);
         return;
     }
