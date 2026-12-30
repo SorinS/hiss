@@ -341,6 +341,7 @@ const ASSIGN_FLAG_INDEX:      u8  = 2;
 const ASSIGN_FLAG_IMMUT:      u8  = 4;
 const ASSIGN_FLAG_MULTI:      u8  = 8;
 const ASSIGN_FLAG_GLOBAL:     u8  = 16; // A target is a global variable (`counter += 1`, `gp.x = 3`).
+const ASSIGN_FLAG_PATH:       u8  = 32; // A field of a field or of an element (`s.a.b`, `xs[i].f`), parsed as the last child.
 const IDENT_FLAG_IMMUT:       u8  = 1;
 const IDENT_FLAG_BUF:         u8  = 2;
 const IDENT_FLAG_GLOBAL_QUAL: u8  = 4;
@@ -601,6 +602,22 @@ fn nth_child(db: const CompilerDb&, parent: i32, idx: i32) -> i32 {
         cur = db.nodes[cur].next;
     }
     return cur;
+}
+
+// An assignment's right-hand side, its first child; -1 for `++` and `--`,
+// which have none (a child they have is the place, ASSIGN_FLAG_INDEX or
+// ASSIGN_FLAG_PATH).
+fn assign_rhs(db: const CompilerDb&, node_id: i32) -> i32 {
+    let op = db.nodes[node_id].op_tok;
+    return if op == TOK_INC || op == TOK_DEC { -1 } else { db.nodes[node_id].first };
+}
+
+// The place an ASSIGN_FLAG_PATH assignment writes, its last child; -1 for
+// another assignment.
+fn assign_path_place(db: const CompilerDb&, node_id: i32) -> i32 {
+    guard (db.nodes[node_id].flags & ASSIGN_FLAG_PATH) != 0 else { return -1; }
+    let rhs = assign_rhs(db, node_id);
+    return if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first };
 }
 
 fn advance_preorder(db: const CompilerDb&, root: i32, cur: i32) -> i32 {

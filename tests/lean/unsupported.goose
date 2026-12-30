@@ -198,13 +198,13 @@ fn main() {
         "immut_mut_ref_skip_ok",
     );
     check_skip(
-        "struct Inner { v: i32 = 0, } struct Outer { inn: Inner, } fn f(o: Outer&) { o.inn.v = 1; }",
+        "struct Inner { v: i32 = 0, } struct Outer { inn: Inner, } fn f(o: Outer) { o.inn.v = 1; }",
         "-- hiss: skipped f: unsupported field or index assignment",
         "field or index assignment",
         "nested_field_assign_skip_ok",
     );
     check_skip(
-        "fn f(out: u8[>..]&) { out[0] += 1; }",
+        "fn f(m: i64[3][2], i: i64) { var g = m; g[i][0] += 1; }",
         "-- hiss: skipped f: unsupported field or index assignment",
         "field or index assignment",
         "compound_index_assign_skip_ok",
