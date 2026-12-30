@@ -29,9 +29,11 @@ open HissTests.Gen.PlaceAssignments
 #guard old_first == .ok 7 && index_held == .ok 1232 && abort_order 1 2 == .ok 5
 #guard elem_abort_order 1 3 == .ok 2 && elem_rhs_writes_other == .ok 49 && elem_compound_rhs_writes == .ok 57
 
--- A `for &x` binder's fields, a field's element whose right-hand side
--- writes the variable, two indexes (goose run: `more 11124 79 5`).
-#guard for_ref_caller == .ok 11124 && field_rhs_writes == .ok 79 && two_index_add 0 1 == .ok 5
+-- An earlier index read before a later one writes it, a `for &x` binder's
+-- fields, a field's element whose right-hand side writes the variable
+-- (goose run: `more 304 11124 79 5 5`).
+#guard later_index == .ok 304 && for_ref_caller == .ok 11124 && field_rhs_writes == .ok 79
+#guard two_index_set 0 1 == .ok 5 && two_index_add 0 1 == .ok 5
 
 -- The index out of bounds and the right-hand side aborting: Goose reports
 -- the index ("index 7 out of bounds"); in bounds, the right-hand side's
@@ -43,6 +45,7 @@ open HissTests.Gen.PlaceAssignments
 
 -- An earlier index out of bounds before a later one that divides by zero:
 -- Goose reports the index ("index 9 out of bounds").
-#guard two_index_add 9 0 == .error .outOfBounds && two_index_add 0 0 == .error .divByZero
+#guard two_index_set 9 0 == .error .outOfBounds && two_index_add 9 0 == .error .outOfBounds
+#guard two_index_set 0 0 == .error .divByZero && two_index_add 0 0 == .error .divByZero
 
 end HissTests.PlaceAssignmentsProps

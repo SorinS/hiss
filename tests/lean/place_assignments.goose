@@ -17,6 +17,8 @@
 // CHECK: index_held_ok
 // CHECK: earlier_index_held_ok
 // CHECK: earlier_index_checked_ok
+// CHECK: element_of_element_held_ok
+// CHECK: element_of_element_checked_ok
 // CHECK: element_reread_ok
 // CHECK: debug_compound_ok
 // CHECK: float_compound_ok
@@ -144,6 +146,16 @@ fn main() {
     // And checked before a later one that may abort.
     src.clear(); src.append(cells); src.append("fn div0(a: i64, b: i64) -> i64 { return a / b; } fn f(rs: R[:], i: i64, z: i64) { rs[i].c[div0(1, z)].v = 5; }");
     check_emit(src[..], "  Hiss.checkIndex rs (i)\n  let _h0 := (← div0 1 z)", "earlier_index_checked_ok", rel);
+    // So too an element assignment whose array is reached through an
+    // element.
+    src.clear(); src.append(bumpi); src.append("struct R { c: i64[2], } fn f(rs: R[:]) { var i: i64 = 0; rs[i].c[bumpi(i)] = 3; }");
+    check_emit(src[..], "  let _h0 := i\n  let (_h2, _h1) := bumpi (i)\n  i := _h1\n  let _h3 ← Hiss.get rs (_h0)\n  let _h4 ← Hiss.set _h3.c (_h2) (3)", "element_of_element_held_ok", rel);
+    check_emit(
+        "struct R { c: i64[2], } fn div0(a: i64, b: i64) -> i64 { return a / b; } fn f(rs: R[:], i: i64, z: i64) { rs[i].c[div0(1, z)] = 5; }",
+        "  Hiss.checkIndex rs (i)\n  let _h0 := (← div0 1 z)",
+        "element_of_element_checked_ok",
+        rel,
+    );
     // The element read after a right-hand side that writes the array, so
     // what it wrote in the element stays.
     src.clear(); src.append(node); src.append("fn setq(ns: N[:], i: i64) -> i64 { ns[i].q = 9; return 4; } fn f(ns: N[:]) { ns[1].p = setq(ns, 1); }");

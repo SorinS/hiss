@@ -7,7 +7,7 @@
 // CHECK: compound 2693 24919 368 2 5312
 // CHECK: elements 1121 2232
 // CHECK: order 7 1232 5 2 49 57
-// CHECK: more 11124 79 5
+// CHECK: more 304 11124 79 5 5
 
 // Place assignments: a compound assignment to an element (`a[i] += v`,
 // `s.h[i]++`), and any assignment to a field of a field or of an element
@@ -24,6 +24,7 @@ struct Doc { nodes: Node[4], count: i64, h: u32[4] }
 struct Tree { doc: Doc, tag: i64 }
 struct Freq { lit: u32[8], total: i64 }
 struct Row { c: i64[2] }
+struct W2 { rows: Row[2] }
 
 // Nested field paths.
 fn nested_set() -> i64 {
@@ -208,6 +209,21 @@ fn elem_compound_rhs_writes() -> i64 {
     return ns[1].parent * 10 + ns[1].next;
 }
 
+// An earlier index is read before a later one writes it.
+fn bumpi(x: i64&) -> i64 {
+    x += 1;
+    return x;
+}
+
+fn later_index() -> i64 {
+    var ns: Node[2] = [Node { parent: 0, next: 0, depth: 0 }, Node { parent: 0, next: 0, depth: 0 }];
+    var w:  W2      = W2 { rows: [Row { c: [0, 0] }, Row { c: [0, 0] }] };
+    var i:  i64     = 0;
+    w.rows[i].c[bumpi(i)] = 3;
+    ns[i].parent = 4;
+    return w.rows[0].c[1] * 100 + w.rows[1].c[1] * 10 + ns[1].parent;
+}
+
 // A `for &x` loop writes its element back.
 fn for_ref(ns: Node[:]) {
     for &n in ns {
@@ -237,6 +253,12 @@ fn field_rhs_writes() -> i64 {
 }
 
 // An earlier index is checked before a later one that may abort.
+fn two_index_set(i: i64, z: i64) -> i64 {
+    var rows: Row[2] = [Row { c: [0, 0] }, Row { c: [0, 0] }];
+    rows[i].c[div0(1, z)] = 5;
+    return rows[0].c[1];
+}
+
 fn two_index_add(i: i64, z: i64) -> i64 {
     var rows: Row[2] = [Row { c: [0, 0] }, Row { c: [0, 0] }];
     rows[i].c[div0(1, z)] += 5;
@@ -248,5 +270,5 @@ fn main() {
     print("compound ", idx_compound(1, 5), " ", idx_bits_caller(), " ", idx_div(1, 3), " ", idx_wrap(), " ", count_lits_caller());
     print("elements ", link_caller(), " ", doc_link_caller());
     print("order ", old_first(), " ", index_held(), " ", abort_order(1, 2), " ", elem_abort_order(1, 3), " ", elem_rhs_writes_other(), " ", elem_compound_rhs_writes());
-    print("more ", for_ref_caller(), " ", field_rhs_writes(), " ", two_index_add(0, 1));
+    print("more ", later_index(), " ", for_ref_caller(), " ", field_rhs_writes(), " ", two_index_set(0, 1), " ", two_index_add(0, 1));
 }

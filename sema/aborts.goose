@@ -1836,7 +1836,7 @@ fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, n
         let base = if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first };
         // A place hiss writes as one (write_place_assign_stmt) starts at a
         // variable.
-        let as_place = op != TOK_ASSIGN;
+        let as_place = op != TOK_ASSIGN || place_has_index(db, base);
         if db.nodes[node_id].ty_kind == TyKind.Unknown || (as_place && place_root(db, base) < 0) {
             mark_skip(plan, "field or index assignment", sp);
             return false;
@@ -2381,6 +2381,15 @@ recursive fn place_has_index(db: const CompilerDb&, node_id: i32) -> bool {
     return k == AstKind.FieldExpr && place_has_index(db, db.nodes[node_id].first);
 }
 
+// Whether an element assignment's array is reached through an element
+// (`xs[i].ys[j] = v`): a place whose indexes are evaluated once, in order
+// (emit/lean.goose, write_place_assign_stmt).
+fn index_assign_base_has_index(db: const CompilerDb&, node_id: i32) -> bool {
+    guard (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 else { return false; }
+    let rhs = assign_rhs(db, node_id);
+    return place_has_index(db, if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first });
+}
+
 // Whether each struct a place takes a field of is one hiss declares.
 recursive fn place_structs_supported(db: const CompilerDb&, node_id: i32) -> bool {
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
@@ -2900,7 +2909,7 @@ fn check_operand_views(db: const CompilerDb&, st: const AnalysisState&, plan: Fn
         let rhs = assign_rhs(db, node_id);
         guard rhs >= 0 else { return true; }
         let base = db.nodes[rhs].next;
-        guard db.nodes[node_id].op_tok != TOK_ASSIGN else { return check_view_before_write(db, st, plan, base, rhs, false, true); }
+        guard db.nodes[node_id].op_tok != TOK_ASSIGN || place_has_index(db, base) else { return check_view_before_write(db, st, plan, base, rhs, false, true); }
         return check_view_before_write(db, st, plan, base, rhs, false, true) && check_place_views(db, st, plan, base, rhs);
     }
     if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_PATH) != 0 {
@@ -4343,8 +4352,7 @@ fn field_slice_written(db: const CompilerDb&, st: const AnalysisState&, node_id:
     if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 && c0 >= 0 {
         let rhs = assign_rhs(db, node_id);
         let base = if rhs >= 0 { db.nodes[rhs].next } else { c0 };
-        guard !is_field_slice(db, base) else { return base; }
-        return if db.nodes[node_id].op_tok != TOK_ASSIGN { place_field_slice(db, base) } else { -1 };
+        return if is_field_slice(db, base) { base } else { place_field_slice(db, base) };
     }
     if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_PATH) != 0 {
         return place_field_slice(db, assign_path_place(db, node_id));
