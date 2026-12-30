@@ -42,6 +42,11 @@ struct FnPlan {
     // An extern fn whose calls hiss writes as a Hiss builtin (Hiss.popcount):
     // not declared, and reported as such (check_extern_header).
     builtin_extern: bool = false,
+    // A declaration of std hiss added (add_std_decls): no function of the
+    // program. A std model's calls are a Hiss model (std_model_lean_name):
+    // neither selected nor declared.
+    std_decl:  bool = false,
+    std_model: bool = false,
     // A skip plan_views found while callees were being collected, made
     // once they are (apply_view_skips).
     view_skip:   bool      = false,
@@ -979,6 +984,8 @@ let EXTERN_EFFECTS_REASON = "extern fn with effects (use --io)";
 // in C among them: with --io it is an IO action that may abort, and its
 // callers are IO too (propagate_one_round); without --io it is skipped.
 fn check_extern_header(db: const CompilerDb&, plan: FnPlan&, allow_io: bool) -> bool {
+    // A std model's parameters are read as any function's (prepare_std_models).
+    if plan.std_model { return true; }
     let sp = db.nodes[plan.fn_node].span;
     if is_scalar_builtin_name(trim_ascii_ws(text_of(db, sp))) {
         plan.selected = false;
@@ -1345,7 +1352,7 @@ fn check_scalar_builtin_call(db: const CompilerDb&, node_id: i32) -> bool {
 // global one), generic, extern or skipped.
 fn program_declares_fn(db: const CompilerDb&, st: const AnalysisState&, ns: const u8[:], bare: const u8[:]) -> bool {
     for p in st.plans {
-        guard trim_ascii_ws(text_of(db, db.nodes[p.fn_node].span)) == bare else { continue; }
+        guard !p.std_decl && trim_ascii_ws(text_of(db, db.nodes[p.fn_node].span)) == bare else { continue; }
         if effective_fn_ns(db, p.fn_node, p.file_id) == ns { return true; }
     }
     return false;
@@ -1461,6 +1468,44 @@ fn check_std_pure_call(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32,
     guard std_call_reaches_std(db, st, plan_idx, node_id, home) else { return false; }
     if home.len > 0 { st.plans[plan_idx].may_abort = true; }
     return true;
+}
+
+// The std models' plans (add_std_decls, std_model): their parameters read,
+// for the mutable ones a call writes back, and whether they abort; never
+// selected, so never declared.
+fn prepare_std_models(db: const CompilerDb&, st: AnalysisState&) {
+    for i in st.plans.len {
+        guard st.plans[i].std_model else { continue; }
+        st.plans[i].selected = false;
+        check_fn_header(db, st.plans[i], st.allow_io);
+        st.plans[i].may_abort = std_model_aborts(trim_ascii_ws(text_of(db, db.nodes[st.plans[i].fn_node].span)));
+    }
+}
+
+// A call of a declaration of std hiss added (add_std_decls): it reaches
+// std's (std_call_reaches_std), or it is skipped as a call into std was
+// before. Whether the call is checked on as any call: std's own extern fns
+// are, declared opaque. A std model's call is done here: its growable
+// byte array `out` a variable, which it writes back, not a limited array,
+// whose capacity the model does not check; its abort the caller's.
+fn check_std_decl_call(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32, callee_idx: i32) -> bool {
+    let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+    let sp = db.nodes[node_id].span;
+    let callee = st.plans[callee_idx];
+    let ns = effective_fn_ns(db, callee.fn_node, callee.file_id);
+    if !std_call_reaches_std(db, st, plan_idx, node_id, ns) || (callee.std_model && callee.skipped) {
+        mark_skip_callee(st.plans[plan_idx], "call to unknown or stdlib fn ", name, sp);
+        return false;
+    }
+    guard callee.std_model else { return true; }
+    if !check_call_mut_ref_aliasing(db, st, st.plans[plan_idx], node_id, callee_idx) { return false; }
+    let out = db.nodes[node_id].first;
+    if db.nodes[out].ty_kind != TyKind.ByteBuf || recv_is_bounded_buf(db, st.plans[plan_idx].fn_node, out) {
+        mark_skip_callee(st.plans[plan_idx], "call into std writing what is no growable byte array: ", name, sp);
+        return false;
+    }
+    if callee.may_abort { st.plans[plan_idx].may_abort = true; }
+    return false;
 }
 
 fn is_alias_sensitive_param(td: TypeDesc) -> bool {
@@ -2596,6 +2641,7 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
         mark_skip_callee(st.plans[plan_idx], what, name, sp);
         return;
     }
+    if st.plans[callee_idx].std_decl && !check_std_decl_call(db, st, plan_idx, node_id, callee_idx) { return; }
     // Where one value goes, Goose takes the call's first result; hiss would
     // write the call as all of them.
     if decl_result_count(db, st.plans[callee_idx].fn_node) > 1 && !call_gives_all_results(db, node_id) {
@@ -5877,6 +5923,8 @@ fn push_fn_plan(db: const CompilerDb&, st: AnalysisState&, mono_nodes: const i32
     let is_m = i32_in_slice(mono_nodes, cur);
     var mname: u8[..128] = [];
     if is_m { copy_bounded_str(mname, trim_ascii_ws(text_of(db, db.nodes[cur].span))); }
+    let std_decl = db.files[fi].is_std_decls;
+    let std_model = std_decl && std_model_lean_name(effective_fn_ns(db, cur, fi), trim_ascii_ws(text_of(db, db.nodes[cur].span))).len > 0;
     st.plans.push(FnPlan {
         fn_node:   cur,
         fn_sym:    fn_sym,
@@ -5884,6 +5932,8 @@ fn push_fn_plan(db: const CompilerDb&, st: AnalysisState&, mono_nodes: const i32
         selected:  db.files[fi].is_target,
         mono_name: mname,
         is_mono:   is_m,
+        std_decl:  std_decl,
+        std_model: std_model,
         ..
     });
     if fn_sym >= 0 && fn_sym < st.sym_to_plan.len && st.sym_to_plan[fn_sym] < 0 {
@@ -6503,6 +6553,7 @@ fn analyze_functions_mono(
     for i in st.plans.len {
         if st.plans[i].selected { check_fn_header(db, st.plans[i], st.allow_io); }
     }
+    prepare_std_models(db, st);
     mark_type_overloads(db, st);
     close_callee_closure(db, st, has_filter, mono_templates, mono_nodes);
     apply_view_skips(st);

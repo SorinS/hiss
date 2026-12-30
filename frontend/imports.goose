@@ -759,6 +759,90 @@ fn program_reads_all_imports(db: const CompilerDb&) -> bool {
     return true;
 }
 
+// The namespace a function declaration names, or its file's (goose_spec.md
+// §11.1): `fn ns::f`, `fn ::f` (the global one), or the file's
+// `namespace ns;`.
+fn fn_decl_ns(db: const CompilerDb&, fn_node: i32) -> const u8[:] {
+    let decl_ns = trim_ascii_ws(text_of(db, db.nodes[fn_node].decl_ns_span));
+    if decl_ns.len > 0 { return decl_ns; }
+    if (db.nodes[fn_node].extra_flags & IDENT_FLAG_GLOBAL_QUAL) != 0 { return ""; }
+    let fid = db.nodes[fn_node].span.file_id;
+    guard fid >= 0 && fid < db.files.len else { return ""; }
+    return trim_ascii_ws(text_of(db, db.files[fid].ns_span));
+}
+
+// Whether a call of the program may call std's `bare` of namespace `ns`:
+// a global one unqualified, as a method or after `::`; a namespaced one as
+// `ns::bare`, a namespace alias resolved.
+fn program_calls_std(db: const CompilerDb&, ns: const u8[:], bare: const u8[:]) -> bool {
+    for i in db.nodes.len {
+        let k = db.nodes[i].kind;
+        guard k == AstKind.CallExpr || k == AstKind.UfcsCallExpr else { continue; }
+        let raw = trim_ascii_ws(text_of(db, db.nodes[i].span));
+        guard strip_ns_prefix(raw) == bare else { continue; }
+        if k == AstKind.UfcsCallExpr {
+            if ns.len == 0 { return true; }
+            continue;
+        }
+        var resolved: u8[>..] = [];
+        let name = if resolve_ns_alias_dyn(db, db.nodes[i].span.file_id, raw, resolved) { resolved[..] } else { raw };
+        let at = slice_find(name, "::");
+        if (if at >= 0 { trim_ascii_ws(name[..at]) } else { "" }) == ns { return true; }
+    }
+    return false;
+}
+
+// Whether the program declares a function `bare`: for a global function of
+// std in any namespace, for a namespaced one in that namespace.
+fn program_declares_name(db: const CompilerDb&, ns: const u8[:], bare: const u8[:]) -> bool {
+    for i in db.nodes.len {
+        guard db.nodes[i].kind == AstKind.FnDecl && trim_ascii_ws(text_of(db, db.nodes[i].span)) == bare else { continue; }
+        let fid = db.nodes[i].span.file_id;
+        guard fid < 0 || fid >= db.files.len || !db.files[fid].is_std_decls else { continue; }
+        if ns.len == 0 || fn_decl_ns(db, i as i32) == ns { return true; }
+    }
+    return false;
+}
+
+// Adds the declarations of std (std_decl) that the program calls and does
+// not declare, each in a file of its std module's name, at its line there,
+// in its namespace: a call of one is then a call of a declared function,
+// checked where it is made (sema/aborts.goose check_std_decl_call). For a
+// program that hiss read every module of (program_reads_all_imports): no
+// module it did not read declares the name.
+fn add_std_decls(db: CompilerDb&) {
+    for mi in 4 {
+        let module = if mi == 0 { "os" } else if mi == 1 { "math" } else if mi == 2 { "std" } else { "base64" };
+        var text: u8[>..] = [];
+        var line: i32     = 1;
+        for i in STD_DECL_COUNT {
+            let m, at, ns, bare, decl = std_decl(i);
+            guard m == module && program_calls_std(db, ns, bare) && !program_declares_name(db, ns, bare) else { continue; }
+            if text.len == 0 && ns.len > 0 {
+                text.append("namespace ");
+                text.append(ns);
+                text.append(";\n");
+                line = 2;
+            }
+            for step in at {
+                if line >= at { break; }
+                text.push('\n');
+                line = inc_i32(line);
+            }
+            text.append(decl);
+            text.push('\n');
+            line = inc_i32(line);
+        }
+        guard text.len > 0 else { continue; }
+        var path: u8[>..] = [];
+        path.append("stdlib/");
+        path.append(module);
+        path.append(".goose");
+        let fid = add_source_text(db, path[..], text[..], false);
+        db.files[fid].is_std_decls = true;
+    }
+}
+
 // An import hiss loaded (handle_import_child_env), or one of a std module
 // that no module of the importing package shadows: an import resolves in
 // the importing file's package first (goose_spec.md §11.1), and hiss

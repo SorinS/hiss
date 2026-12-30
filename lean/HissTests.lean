@@ -53,3 +53,5 @@ import HissTests.Gen.TerminatingLoops
 import HissTests.TerminatingLoopsProps
 import HissTests.Gen.StdCalls
 import HissTests.StdCallsProps
+import HissTests.Gen.StdWrites
+import HissTests.StdWritesProps

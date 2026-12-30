@@ -1333,6 +1333,131 @@ def binary_u64be (data : Array UInt8) (pos : Int64) : Res UInt64 := do
   let lo ← binary_u32be data (pos + 4)
   return (hi.toUInt64 <<< 32) ||| lo.toUInt64
 
+/-- The digits of `x` in `base` before `acc`, most significant first, letters lower-case
+from 10: std's digit loop (`docs/goose_spec.md` §12), `fuel` bounding its trips, 64 being
+enough for a `u64` in any base from 2. -/
+def uintDigits (base : Nat) : Nat → Nat → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | fuel + 1, x, acc =>
+      if x = 0 then acc
+      else
+        let d := x % base
+        let c : UInt8 := if d < 10 then (48 + d).toUInt8 else (87 + d).toUInt8
+        uintDigits base fuel (x / base) (c :: acc)
+
+/-- The text of `v` in `base` (2..36): `0`, or its digits (`docs/goose_spec.md` §12). -/
+def uintText (v : UInt64) (base : Nat) : List UInt8 :=
+  if v = 0 then [48] else uintDigits base 64 v.toNat []
+
+/-- `format_uint(out, v, base, width, padc)` into a growable byte array
+(`docs/goose_spec.md` §12, std's `format_uint`): the digits of `v` in `base`,
+right-aligned in `width` with `padc`, appended to `out`. A base outside 2..36 aborts. -/
+def format_uint (out : Array UInt8) (v : UInt64) (base width : Int64) (padc : UInt8) : Res (Array UInt8) :=
+  if base.toInt < 2 ∨ 36 < base.toInt then
+    .error .abort
+  else
+    let ds := uintText v base.toInt.toNat
+    .ok (out ++ Array.replicate (width.toInt - ds.length).toNat padc ++ ds.toArray)
+
+/-- `format_int(out, v, base, width, padc)` into a growable byte array
+(`docs/goose_spec.md` §12, std's `format_int`): a negative `v` puts its sign in front of
+any padding (`-0042`), then its magnitude, taken in unsigned arithmetic, which holds
+`i64.min`'s, in `width - 1`. A base outside 2..36 aborts. -/
+def format_int (out : Array UInt8) (v : Int64) (base width : Int64) (padc : UInt8) : Res (Array UInt8) :=
+  if base.toInt < 2 ∨ 36 < base.toInt then
+    .error .abort
+  else if v < 0 then
+    format_uint (out.push 45) (0 - v.toUInt64) base (if width > 0 then width - 1 else 0) padc
+  else
+    format_uint out v.toUInt64 base width padc
+
+/-- The base64 character of a 6-bit value (`docs/goose_spec.md` §12, std's
+`base64::symbol`, RFC 4648 table 1). -/
+def base64Symbol (b : UInt8) : UInt8 :=
+  if b < 26 then b + 65 else if b < 52 then b + 71 else if b < 62 then b - 4 else if b == 62 then 43 else 47
+
+/-- The 6-bit value of a base64 character, `255` for any other byte (`docs/goose_spec.md`
+§12, std's `base64::value`). -/
+def base64Value (c : UInt8) : UInt8 :=
+  if c - 65 < 26 then c - 65
+  else if c - 97 < 26 then c - 71
+  else if c - 48 < 10 then c + 4
+  else if c == 43 then 62
+  else if c == 47 then 63
+  else 255
+
+/-- The text of `src` from byte `i` on after `acc`: four characters for every three bytes,
+the last group padded with `=` (`docs/goose_spec.md` §12), `fuel` bounding its trips. -/
+def base64EncodeFrom (src : Array UInt8) : Nat → Nat → Array UInt8 → Array UInt8
+  | 0, _, acc => acc
+  | fuel + 1, i, acc =>
+      if i + 3 ≤ src.size then
+        let s0 := src.getD i 0
+        let s1 := src.getD (i + 1) 0
+        let s2 := src.getD (i + 2) 0
+        let acc := acc.push (base64Symbol (s0 >>> 2)) |>.push (base64Symbol (((s0 &&& 3) <<< 4) ||| (s1 >>> 4)))
+        let acc := acc.push (base64Symbol (((s1 &&& 15) <<< 2) ||| (s2 >>> 6))) |>.push (base64Symbol (s2 &&& 63))
+        base64EncodeFrom src fuel (i + 3) acc
+      else if i < src.size then
+        let s0 := src.getD i 0
+        let two := i + 2 = src.size
+        let s1 : UInt8 := if two then src.getD (i + 1) 0 else 0
+        let acc := acc.push (base64Symbol (s0 >>> 2)) |>.push (base64Symbol (((s0 &&& 3) <<< 4) ||| (s1 >>> 4)))
+        (acc.push (if two then base64Symbol ((s1 &&& 15) <<< 2) else 61)).push 61
+      else
+        acc
+
+/-- `base64::encode(out, src)` (`docs/goose_spec.md` §12, std's `base64`): the base64 text
+of `src` appended to `out` (RFC 4648 §4). -/
+def base64_encode (out src : Array UInt8) : Array UInt8 :=
+  base64EncodeFrom src (src.size / 3 + 1) 0 out
+
+/-- The bytes of the groups of four characters of `body` from `i` on after `acc`, and the
+OR of their values with `seen`, `255` where one is no base64 character (`docs/goose_spec.md`
+§12), `fuel` bounding its trips. -/
+def base64DecodeFrom (body : Array UInt8) : Nat → Nat → UInt8 → Array UInt8 → UInt8 × Array UInt8
+  | 0, _, seen, acc => (seen, acc)
+  | fuel + 1, i, seen, acc =>
+      if i + 4 ≤ body.size then
+        let a := base64Value (body.getD i 0)
+        let b := base64Value (body.getD (i + 1) 0)
+        let c := base64Value (body.getD (i + 2) 0)
+        let d := base64Value (body.getD (i + 3) 0)
+        let acc := acc.push ((a <<< 2) ||| (b >>> 4)) |>.push ((b <<< 4) ||| (c >>> 2)) |>.push ((c <<< 6) ||| d)
+        base64DecodeFrom body fuel (i + 4) (seen ||| a ||| b ||| c ||| d) acc
+      else
+        (seen, acc)
+
+/-- `base64::decode(out, src)` (`docs/goose_spec.md` §12, std's `base64`): whether `src` is
+valid base64, whole groups of four characters, the last of which may end in one or two `=`,
+and `out` with the bytes it encodes appended, or `out` as it was where it is not valid. The
+unused bits of the last group are not checked. -/
+def base64_decode (out src : Array UInt8) : Bool × Array UInt8 :=
+  if src.size % 4 ≠ 0 then
+    (false, out)
+  else
+    let padding : Nat :=
+      if src.size > 0 ∧ src.getD (src.size - 1) 0 == 61 then
+        (if src.getD (src.size - 2) 0 == 61 then 2 else 1)
+      else
+        0
+    let bodyLen := src.size - (if padding > 0 then 4 else 0)
+    let tail := src.extract bodyLen (src.size - padding)
+    let (seen, bytes) := base64DecodeFrom (src.extract 0 bodyLen) (bodyLen / 4 + 1) 0 0 #[]
+    if seen == 255 then
+      (false, out)
+    else if tail.size ≥ 2 then
+      let a := base64Value (tail.getD 0 0)
+      let b := base64Value (tail.getD 1 0)
+      let c := if tail.size = 3 then base64Value (tail.getD 2 0) else 0
+      if (a ||| b ||| c) == 255 then
+        (false, out)
+      else
+        let bytes := bytes.push ((a <<< 2) ||| (b >>> 4))
+        (true, out ++ (if tail.size = 3 then bytes.push ((b <<< 4) ||| (c >>> 2)) else bytes))
+    else
+      (true, out ++ bytes)
+
 -- ---------------------------------------------------------------------------
 -- Reusable Int64, Res, division, and shift-count lemmas
 -- ---------------------------------------------------------------------------
