@@ -248,38 +248,25 @@ recursive fn clone_subtree_subst(
     return nid;
 }
 
-fn find_template_fn(db: const CompilerDb&, call_n: i32) -> i32 {
-    let raw = trim_ascii_ws(text_of(db, db.nodes[call_n].span));
-    let fid = db.nodes[call_n].span.file_id;
+// The generic function a call with type arguments calls: of the call's
+// overload set as goose looks it up (call_candidates, goose_spec.md
+// §11.1), the one generic function with at least as many type parameters
+// that takes as many arguments, written type arguments binding the leading
+// ones (§7.7). -1 where there is none, several, or one with more type
+// parameters than written (the rest inferred, which hiss does not do here):
+// the caller is then skipped (generic_call_problem).
+fn explicit_template(db: const CompilerDb&, call_n: i32, caller: i32) -> i32 {
+    var cands: i32[>..] = [];
+    call_candidates(db, call_n, caller, cands);
     let argc = count_call_args(db, call_n);
-    var resolved: u8[>..] = [];
-    let lookup = if resolve_ns_alias_dyn(db, fid, raw, resolved) { resolved[..] } else { raw };
-    let sym = find_symbol(db, lookup);
-    var cur = sym;
-    for step in inc_i32(db.symbols.len as i32) {
-        guard cur >= 0 && cur < db.symbols.len else { break; }
-        if db.symbols[cur].kind == SymKind.FnSym {
-            let fn_n = db.symbols[cur].decl_node;
-            if fn_n >= 0 && fn_n < db.nodes.len && db.nodes[fn_n].gen_count > 0
-                && fn_accepts_argc(db, fn_n, argc) {
-                return fn_n;
-            }
-        }
-        let nxt = db.symbols[cur].next_overload;
-        guard nxt > cur else { break; }
-        cur = nxt;
+    var found: i32 = -1;
+    for c in cands {
+        guard db.nodes[c].gen_count >= db.nodes[call_n].gen_count && fn_accepts_argc(db, c, argc) else { continue; }
+        guard found < 0 else { return -1; }
+        found = c;
     }
-    for i in db.symbols.len {
-        if db.symbols[i].kind != SymKind.FnSym { continue; }
-        if sym_matches_name(db, i as i32, lookup) {
-            let fn_n = db.symbols[i].decl_node;
-            if fn_n >= 0 && fn_n < db.nodes.len && db.nodes[fn_n].gen_count > 0
-                && fn_accepts_argc(db, fn_n, argc) {
-                return fn_n;
-            }
-        }
-    }
-    return -1;
+    guard found >= 0 && db.nodes[found].gen_count == db.nodes[call_n].gen_count else { return -1; }
+    return found;
 }
 
 // The instances of generic functions made so far, an entry each: its
@@ -504,11 +491,11 @@ fn count_tmpl_insts(tmpls: const i32[>..]&, tmpl_fn: i32) -> i32 {
     return c;
 }
 
-fn specialize_call_site(db: CompilerDb&, call_n: i32, mt: MonoTables&) {
+fn specialize_call_site(db: CompilerDb&, call_n: i32, caller: i32, mt: MonoTables&) {
     let cname = trim_ascii_ws(text_of(db, db.nodes[call_n].span));
     if cname == "default" || is_scalar_builtin_name(cname) { return; }
-    let tmpl_fn = find_template_fn(db, call_n);
-    guard tmpl_fn >= 0 && db.nodes[tmpl_fn].gen_count == db.nodes[call_n].gen_count else { return; }
+    let tmpl_fn = explicit_template(db, call_n, caller);
+    guard tmpl_fn >= 0 else { return; }
     var pnames: u8[..64][>..]  = [];
     var atexts: u8[..128][>..] = [];
     collect_gen_param_names(db, tmpl_fn, pnames);
@@ -609,7 +596,7 @@ fn monomorphize_explicit(db: CompilerDb&, mt: MonoTables&) {
                 guard cur >= 0 && cur < db.nodes.len else { break; }
                 let k = db.nodes[cur].kind;
                 if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && db.nodes[cur].gen_count > 0 {
-                    specialize_call_site(db, cur, mt);
+                    specialize_call_site(db, cur, fn_n, mt);
                 }
                 cur = advance_preorder(db, fn_n, cur);
             }

@@ -168,7 +168,11 @@ recording canonical mangled names (`encode_blocks__u8_128`,
 `decode_blocks__u8_64`). An instance is told apart by its template and its
 type arguments as texts, not by its mangled name (`u8[4]` and `u8[..4]`
 mangle alike); a name another instance, or a concrete overload's type
-overload name, has takes a number (`len_of__u8_4_2`).
+overload name, has takes a number (`len_of__u8_4_2`). A call with type
+arguments instantiates the generic function of its overload set as goose
+looks it up (§11.1), the one with as many type parameters that takes the
+arguments; where there are several, or one with more (goose infers the
+rest), the call is left to the caller's skip.
 
 Calls that write no type arguments are instantiated after typechecking,
 round by round, each round typed again (an instance's own calls, and the
