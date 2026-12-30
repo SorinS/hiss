@@ -63,3 +63,7 @@ import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
 import HissTests.Gen.MutualRecursion
 import HissTests.MutualRecursionProps
+import HissTests.Gen.Guards
+import HissTests.GuardsProps
+import HissTests.Gen.LoopBreaks
+import HissTests.LoopBreaksProps
