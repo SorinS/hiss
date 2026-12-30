@@ -813,12 +813,18 @@ fn infer_bin_expr(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, expected: TypeDe
         return record_node_ty(db, node_id, prim_ty(if is_cmp_tok(op) { TyKind.Bool } else { TyKind.F32 }));
     }
     if is_cmp_tok(op) {
-        if (lt.kind == TyKind.U64 && is_signed_ty(rt.kind) && is_known_nonneg_node(db, rhs))
-            || (rt.kind == TyKind.U64 && is_signed_ty(lt.kind) && is_known_nonneg_node(db, lhs)) {
-            mark_coercion(db, lhs, TyKind.U64);
-            mark_coercion(db, rhs, TyKind.U64);
+        // A u64 meets a signed operand only where that is known non-negative
+        // (goose_spec.md §6.1): it converts to u64 without changing value, and
+        // the comparison is unsigned. hiss knows a literal, a `.len` and a
+        // `.cap`, not a `let` bound to one (whose writable references goose
+        // checks): such a comparison is no type hiss writes.
+        let lu = lt.kind == TyKind.U64 && is_signed_ty(rt.kind);
+        let ru = rt.kind == TyKind.U64 && is_signed_ty(lt.kind);
+        if (lu && is_known_nonneg_node(db, rhs)) || (ru && is_known_nonneg_node(db, lhs)) {
+            db.nodes[if lu { rhs } else { lhs }].coerce_ty = TyKind.U64;
             return record_node_ty(db, node_id, prim_ty(TyKind.Bool));
         }
+        if lu || ru { return record_node_ty(db, node_id, prim_ty(TyKind.Unsupported)); }
         let uni = unify_num_ty(lt.kind, rt.kind);
         if is_int_ty(uni) || is_float_ty(uni) {
             mark_coercion(db, lhs, uni);

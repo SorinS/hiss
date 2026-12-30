@@ -9,6 +9,9 @@
 // CHECK: named_cap_ok
 // CHECK: local_cap_ok
 // CHECK: lowered_cap_ok
+// CHECK: u64_len_ok
+// CHECK: u64_cap_ok
+// CHECK: u64_let_skip_ok
 // CHECK: elem_cap_skip_ok
 // CHECK: call_cap_skip_ok
 // CHECK: runtime_cap_skip_ok
@@ -85,6 +88,12 @@ fn main() {
         "pure ((decide ((_h2) > ((9 : Int64)))) : Bool)",
         "lowered_cap_ok",
     );
+
+    // Against a u64, a `.len` or a `.cap` converts to u64 (§6.1); a `let`
+    // bound to one, which goose checks for writable references, skips.
+    check_emit("fn f(x: u64, s: const u8[:]) -> bool { return x < s.len; }", "return x < (Hiss.cast (Hiss.len s) : UInt64)", "u64_len_ok");
+    check_emit("fn f(x: u64, b: u8[..8]) -> bool { return x > b.cap; }", "return x > (Hiss.cast (8 : Int64) : UInt64)", "u64_cap_ok");
+    check_skip("fn f(x: u64, s: const u8[:]) -> bool { let n = s.len; return x < n; }", "incompatible binary operand types", "u64_let_skip_ok");
 
     // An element, a call's result: goose evaluates the receiver, which may abort.
     check_skip(
