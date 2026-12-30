@@ -218,7 +218,9 @@ fn skip_cases() {
     expect_skip(
         "import std;\nstruct C { host: u8[>..] }\nfn fld(c: C&, v: i64) { format_int(c.host, v); }\n",
         false,
-        ["-- hiss: skipped fld: unsupported non-identifier mutable ref argument ("],
+        // A field given to a std write stays skipped: since place arguments
+        // (feat/place-arguments), by its rule for a place given to an extern.
+        ["-- hiss: skipped fld: unsupported element, field or slice passed to extern fn format_int ("],
         "place_skip_ok",
     );
     // From namespace json, `format_int` is json's.
