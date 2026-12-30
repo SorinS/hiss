@@ -97,10 +97,12 @@ def goes_up (x : Int64) : Bool := Id.run do
 def root3 (x : Float) : Float := Id.run do
   return cbrt x
 
-partial def spin (n : Int64) (x : UInt64) : UInt64 := Id.run do
+def spin (n : Int64) (x : UInt64) : UInt64 := Id.run do
   if n <= 0 then
     return rotl64 x 1
   return spin (n - 1) x
+termination_by Hiss.trips 0 n
+decreasing_by all_goals hiss_down
 
 def bits (x : UInt64) : Int64 := Id.run do
   return Hiss.popcount x
