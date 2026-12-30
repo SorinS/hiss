@@ -1292,6 +1292,25 @@ fn guard_skips_rest(db: const CompilerDb&, node_id: i32) -> bool {
     return db.nodes[node_id].next >= 0 && !guard_else_leaves(db, node_id);
 }
 
+// Whether a `break` leaves a `block { }`: it binds to the innermost loop
+// or `block` (goose_spec.md §6.4). hiss writes a block's statements in
+// line, where Lean's `break` would leave the loop around them.
+fn break_leaves_block_expr(db: const CompilerDb&, node_id: i32) -> bool {
+    var p = db.nodes[node_id].parent;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len else { return false; }
+        let k = db.nodes[p].kind;
+        if k == AstKind.ForStmt || k == AstKind.WhileStmt || k == AstKind.LoopStmt || k == AstKind.FnDecl {
+            return false;
+        }
+        if k == AstKind.BlockExpr && slice_starts_with(trim_ascii_ws(text_of(db, db.nodes[p].span)), "block") {
+            return true;
+        }
+        p = db.nodes[p].parent;
+    }
+    return false;
+}
+
 fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) -> bool {
     let k = db.nodes[node_id].kind;
     let sp = db.nodes[node_id].span;
@@ -1315,6 +1334,10 @@ fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) ->
         return false;
     }
     if k == AstKind.UnresolvedHazard { mark_skip(plan, "unrecognized syntax", sp); return true; }
+    if k == AstKind.BreakStmt && break_leaves_block_expr(db, node_id) {
+        mark_skip(plan, "break out of a block expression", sp);
+        return true;
+    }
     if k == AstKind.ForStmt {
         let flags = db.nodes[node_id].flags;
         if (flags & FOR_FLAG_CONST) != 0 {
