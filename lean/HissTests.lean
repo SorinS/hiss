@@ -41,5 +41,7 @@ import HissTests.Gen.StdCalls
 import HissTests.StdCallsProps
 import HissTests.Gen.StdWrites
 import HissTests.StdWritesProps
+import HissTests.Gen.EvaluationOrder
+import HissTests.EvaluationOrderProps
 import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
