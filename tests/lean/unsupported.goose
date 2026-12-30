@@ -38,6 +38,8 @@
 // CHECK: bounded_unknown_cap_skip_ok
 // CHECK: match_unres_qual_skip_ok
 // CHECK: match_unknown_const_skip_ok
+// CHECK: long_block_skip_ok
+// CHECK: block_at_limit_ok
 
 import std;
 import hiss from "../..";
@@ -281,4 +283,26 @@ fn main() {
         "unknown identifier RED",
         "match_unknown_const_skip_ok",
     );
+    // A block longer than Lean's `do` elaborator takes (256 statements).
+    var long_fn: u8[>..] = [];
+    long_fn.append("fn f(a: i64) -> i64 { var x = a; ");
+    for i in 257 { long_fn.append("x += 1; "); }
+    long_fn.append("return x; }");
+    check_skip(
+        long_fn[..],
+        "-- hiss: skipped f: unsupported block longer than Lean's do elaborator takes (256 statements): 259 statements",
+        "block longer than Lean's do elaborator takes (256 statements): 259 statements",
+        "long_block_skip_ok",
+    );
+    var at_limit: u8[>..] = [];
+    at_limit.append("fn f(a: i64) -> i64 { var x = a; ");
+    for i in 254 { at_limit.append("x += 1; "); }
+    at_limit.append("return x; }");
+    var out:   u8[>..] = [];
+    var diags: u8[>..] = [];
+    if !hiss::lean_of_source("ok.goose", at_limit[..], "", out, diags) {
+        print("block_at_limit skipped\n", diags[..]);
+        exit(1);
+    }
+    print("block_at_limit_ok");
 }

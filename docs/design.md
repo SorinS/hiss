@@ -237,6 +237,10 @@ or reports it:
 
 - Every emitted declaration (`def`, `structure`, `inductive`, `abbrev`) is
   complete and well-typed.
+- A function with a block of more than 256 statements is skipped ("block
+  longer than Lean's do elaborator takes"): Lean's `do` elaborator recurses
+  about twice per statement of a block, within a default maxRecDepth of 512,
+  and a longer block fails the module holding it.
 - The module declares every struct, enum, type alias (an `abbrev`) and
   constant hiss translates, whether a translated function uses it or not, so
   that it mirrors the file and proofs can name them.
