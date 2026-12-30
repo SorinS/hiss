@@ -1255,13 +1255,14 @@ recursive fn block_leaves(db: const CompilerDb&, blk: i32) -> bool {
 
 // Whether a statement never reaches its end: a `return`, `break` or
 // `continue`, `abort()` or `panic()`, an `if` whose branches all leave,
-// a block that does. A loop is not looked into: a `break` in it leaves
-// the loop, not the block holding it.
+// a block that does, a `loop` no `break` leaves (loop_falls). A `break`
+// in a loop leaves the loop, not the block holding it.
 recursive fn stmt_leaves(db: const CompilerDb&, node_id: i32) -> bool {
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
     let k = db.nodes[node_id].kind;
     if k == AstKind.ReturnStmt || k == AstKind.BreakStmt || k == AstKind.ContinueStmt { return true; }
     if k == AstKind.Block { return block_leaves(db, node_id); }
+    if k == AstKind.LoopStmt { return !loop_falls(db, node_id); }
     if k == AstKind.CallExpr {
         let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
         return name == "abort" || name == "panic";
@@ -1292,23 +1293,42 @@ fn guard_skips_rest(db: const CompilerDb&, node_id: i32) -> bool {
     return db.nodes[node_id].next >= 0 && !guard_else_leaves(db, node_id);
 }
 
-// Whether a `break` leaves a `block { }`: it binds to the innermost loop
-// or `block` (goose_spec.md §6.4). hiss writes a block's statements in
-// line, where Lean's `break` would leave the loop around them.
-fn break_leaves_block_expr(db: const CompilerDb&, node_id: i32) -> bool {
+// What a `break` leaves: the innermost loop or `block { }` around it
+// (goose_spec.md §6.4); -1 where there is none in its function.
+fn break_target(db: const CompilerDb&, node_id: i32) -> i32 {
     var p = db.nodes[node_id].parent;
     for step in db.nodes.len {
-        guard p >= 0 && p < db.nodes.len else { return false; }
+        guard p >= 0 && p < db.nodes.len else { return -1; }
         let k = db.nodes[p].kind;
-        if k == AstKind.ForStmt || k == AstKind.WhileStmt || k == AstKind.LoopStmt || k == AstKind.FnDecl {
-            return false;
-        }
+        if k == AstKind.ForStmt || k == AstKind.WhileStmt || k == AstKind.LoopStmt { return p; }
+        if k == AstKind.FnDecl { return -1; }
         if k == AstKind.BlockExpr && slice_starts_with(trim_ascii_ws(text_of(db, db.nodes[p].span)), "block") {
-            return true;
+            return p;
         }
         p = db.nodes[p].parent;
     }
-    return false;
+    return -1;
+}
+
+// Whether a `break` leaves a `block { }`. hiss writes a block's
+// statements in line, where Lean's `break` would leave the loop around
+// them.
+fn break_leaves_block_expr(db: const CompilerDb&, node_id: i32) -> bool {
+    let t = break_target(db, node_id);
+    return t >= 0 && db.nodes[t].kind == AstKind.BlockExpr;
+}
+
+// Whether a loop can reach its end: a `break` in it leaves it, not a loop
+// or `block` inside it. A `loop` with none runs until a `return` or an
+// abort, or forever.
+fn loop_falls(db: const CompilerDb&, loop_id: i32) -> bool {
+    var cur = loop_id;
+    for step in db.nodes.len {
+        cur = advance_preorder(db, loop_id, cur);
+        guard cur >= 0 else { return false; }
+        if db.nodes[cur].kind == AstKind.BreakStmt && break_target(db, cur) == loop_id { return true; }
+    }
+    return true;
 }
 
 fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) -> bool {
@@ -1336,6 +1356,10 @@ fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) ->
     if k == AstKind.UnresolvedHazard { mark_skip(plan, "unrecognized syntax", sp); return true; }
     if k == AstKind.BreakStmt && break_leaves_block_expr(db, node_id) {
         mark_skip(plan, "break out of a block expression", sp);
+        return true;
+    }
+    if k == AstKind.BreakStmt && db.nodes[node_id].first >= 0 {
+        mark_skip(plan, "break with a value", sp);
         return true;
     }
     if k == AstKind.ForStmt {

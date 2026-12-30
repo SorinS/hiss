@@ -27,3 +27,5 @@ import HissTests.Gen.LeanNames
 import HissTests.LeanNamesProps
 import HissTests.Gen.Guards
 import HissTests.GuardsProps
+import HissTests.Gen.LoopBreaks
+import HissTests.LoopBreaksProps
