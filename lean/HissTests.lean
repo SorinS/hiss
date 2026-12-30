@@ -59,3 +59,5 @@ import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
 import HissTests.Gen.MutualRecursion
 import HissTests.MutualRecursionProps
+import HissTests.Gen.CallConstants
+import HissTests.CallConstantsProps
