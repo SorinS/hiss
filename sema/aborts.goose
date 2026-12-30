@@ -9,6 +9,7 @@ import std;
 import model.db;
 import config.loader;
 import sema.types;
+import sema.generics;
 
 struct FnPlan {
     fn_node:          i32       = -1,
@@ -1120,6 +1121,10 @@ fn find_plan_by_node(db: const CompilerDb&, st: const AnalysisState&, node_id: i
         let pidx = st.sym_to_plan[sym];
         if pidx >= 0 && pidx < st.plans.len {
             let p_node = st.plans[pidx].fn_node;
+            // A call left pointing at a generic function (no instance took
+            // it, sema/generics.goose) is a call of that function, whatever
+            // other overloads its name has.
+            if is_generic_template(db, p_node) { return pidx; }
             if fn_accepts_argc(db, p_node, count_call_args(db, node_id)) && !st.plans[pidx].mangle_types {
                 return pidx;
             }
@@ -2426,6 +2431,14 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
     let callee_idx = find_plan_by_node(db, st, node_id);
     if callee_idx < 0 && calls_type_overload(db, st, node_id) {
         mark_skip_callee(st.plans[plan_idx], "overload the argument types do not pick: ", name, sp);
+        return;
+    }
+    // A call of a generic function that no instance took (sema/generics.goose
+    // says why): written as a call of the template, which is no definition.
+    if callee_idx >= 0 && is_generic_template(db, st.plans[callee_idx].fn_node) {
+        var why: u8[..256] = [];
+        generic_call_problem(db, node_id, st.plans[plan_idx].fn_node, why);
+        mark_skip(st.plans[plan_idx], why[..], sp);
         return;
     }
     if is_builtin_extern_callee(db, st, node_id, callee_idx) && check_scalar_builtin_call(db, node_id) {
