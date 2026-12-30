@@ -41,3 +41,5 @@ import HissTests.Gen.FirstResult
 import HissTests.FirstResultProps
 import HissTests.Gen.GenericInference
 import HissTests.GenericInferenceProps
+import HissTests.Gen.LimitedCapacity
+import HissTests.LimitedCapacityProps

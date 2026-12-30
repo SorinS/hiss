@@ -3529,6 +3529,28 @@ recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, p
     }
 }
 
+// `.cap` of a limited array of static capacity, `T[..k]`: k (goose_spec.md
+// §3.3), where the receiver is a variable or a field of one, which goose
+// evaluates without an effect (codegen's GenLoc; its optimizer folds such
+// a `.cap` to k too). -1 for any other `.cap`: of a `T[..]`, whose capacity
+// is chosen when it is built; of a capacity hiss does not evaluate; of an
+// element or a call's result, whose evaluation may abort; of a growable
+// array or a slice, which goose refuses (`.cap` is for limited arrays).
+fn static_cap_of(db: const CompilerDb&, base: i32) -> i32 {
+    guard base >= 0 && base < db.nodes.len && db.nodes[base].array_kind == ArrayKind.StaticCap else { return -1; }
+    guard is_slice_or_buf_ty(db.nodes[base].ty_kind) && field_path_root(db, base) >= 0 else { return -1; }
+    return db.nodes[base].arr_len;
+}
+
+// Why hiss does not write a `.cap` (static_cap_of -1).
+fn cap_skip_reason(db: const CompilerDb&, base: i32) -> const u8[:] {
+    let ak = db.nodes[base].array_kind;
+    guard ak == ArrayKind.StaticCap || ak == ArrayKind.Bounded else { return "slice or buffer .cap"; }
+    if ak == ArrayKind.Bounded { return "limited array .cap of a T[..], whose capacity its type does not give"; }
+    if db.nodes[base].arr_len < 0 { return "limited array .cap of a capacity hiss does not evaluate"; }
+    return "limited array .cap of an element or a value, not a variable or field";
+}
+
 recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     guard node_id >= 0 && node_id < db.nodes.len else { return; }
     guard !st.plans[plan_idx].skipped else { return; }
@@ -3544,8 +3566,8 @@ recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx:
     }
     if k == AstKind.FieldExpr && trim_ascii_ws(text_of(db, db.nodes[node_id].aux_span)) == "cap" {
         let base = db.nodes[node_id].first;
-        if base >= 0 && is_slice_or_buf_ty(db.nodes[base].ty_kind) {
-            mark_skip(st.plans[plan_idx], "slice or buffer .cap", db.nodes[node_id].span);
+        if base >= 0 && is_slice_or_buf_ty(db.nodes[base].ty_kind) && static_cap_of(db, base) < 0 {
+            mark_skip(st.plans[plan_idx], cap_skip_reason(db, base), db.nodes[node_id].span);
             return;
         }
     }
