@@ -52,6 +52,9 @@ struct FnPlan {
     // least plan index among them, all written in one `mutual` block; -1
     // otherwise.
     cycle: i32 = -1,
+    // plan_views refused the function (views_refused, while its body is
+    // walked): fix/reference-let's referent check leaves it to that skip.
+    views_refused: bool = false,
     // A skip plan_views found while callees were being collected, made
     // once they are (apply_view_skips).
     view_skip:   bool      = false,
@@ -778,18 +781,18 @@ fn collect_decl_skips(db: const CompilerDb&, st: const AnalysisState&, out: Decl
                     }
                     push_decl_skip(db, "var", cur, cur, why[..], out);
                 }
-            } else if k == AstKind.LetDecl && sym >= 0 && i32_in_slice(st.written_lets[..], sym) {
-                // Declared every declaration hiss translates, but a `let` the
-                // program writes is no constant (collect_written_lets).
-                why.clear();
-                reason_push(why, "let global the program writes");
-                push_decl_skip(db, "let", cur, cur, why[..], out);
             } else if (k == AstKind.ConstDecl || k == AstKind.LetDecl) && sym >= 0 && sym < db.symbols.len && !const_is_declared(db, sym) {
                 stack.clear();
                 let _, at = const_problem(db, sym, st.debug_mode, stack, why);
                 const_left_reason(db, st, sym, why);
                 let kw = if db.symbols[sym].is_var { "var" } else if k == AstKind.ConstDecl { "const" } else { "let" };
                 push_decl_skip(db, kw, cur, at, why[..], out);
+            } else if k == AstKind.LetDecl && sym >= 0 && i32_in_slice(st.written_lets[..], sym) {
+                // Every declaration hiss translates is declared, but a `let`
+                // the program writes is no constant (collect_written_lets).
+                why.clear();
+                reason_push(why, "let global the program writes");
+                push_decl_skip(db, "let", cur, cur, why[..], out);
             }
             cur = db.nodes[cur].next;
         }
@@ -4891,9 +4894,11 @@ fn check_reference_binding(db: const CompilerDb&, st: const AnalysisState&, plan
     }
     let target = if is_addr { db.nodes[rhs].first } else { rhs };
     // A local plan_views reads out of its storage where that is written
-    // (#26's views) is no copy: only a reference written as one is skipped.
+    // (#26's views) is no copy, and one plan_views refuses skips the
+    // function with its reason: only a reference written as a copy is
+    // skipped here.
     let planned = node_id < st.node_view.len && st.node_view[node_id] >= 0;
-    guard is_ref && !planned && later_writes_referent(db, st, node_id, target) else { return true; }
+    guard is_ref && !planned && !plan.views_refused && later_writes_referent(db, st, node_id, target) else { return true; }
     mark_skip_callee(plan, "write to the referent of reference binding ", name, db.nodes[node_id].span);
     return false;
 }
@@ -8019,7 +8024,9 @@ fn plan_views_then_walk(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32
     let line = st.plans[plan_idx].skip_line;
     let col = st.plans[plan_idx].skip_col;
     st.plans[plan_idx].skipped = false;
+    st.plans[plan_idx].views_refused = view_skip;
     walk_body_node(db, st, plan_idx, st.plans[plan_idx].body_node);
+    st.plans[plan_idx].views_refused = false;
     guard view_skip && !st.plans[plan_idx].skipped else { return; }
     if pending {
         st.plans[plan_idx].view_skip = true;

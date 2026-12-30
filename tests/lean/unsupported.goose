@@ -265,8 +265,8 @@ fn main() {
     // parses.
     check_skip(
         "fn f(x: i64) -> i64 requires x > 0 { return 10 / x; }",
-        "-- hiss: skipped f: unsupported unsupported return type",
-        "unsupported return type",
+        "-- hiss: skipped f: unsupported return type i64 requires x > 0",
+        "unsupported return type i64 requires x > 0",
         "requires_result_skip_ok",
     );
     // A global a thread_fn uses is not threaded (tests/lean/global_state.goose).
