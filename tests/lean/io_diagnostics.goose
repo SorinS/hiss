@@ -227,7 +227,7 @@ fn main() {
     let leave_src = "fn leave(n: i64) { return n * 10 from build; } fn build(n: i64) -> i64 { if n > 0 { leave(n); } return 0; } fn other(n: i64) -> i64 { return n + 1; }";
     check_skip_opts(
         leave_src,
-        "-- hiss: skipped leave: unsupported return ... from target (inline.goose:1:4)\n-- hiss: skipped build: unsupported calls skipped fn leave (inline.goose:1:51)\nimport Hiss",
+        "-- hiss: skipped leave: unsupported return ... from target (inline.goose:1:27)\n-- hiss: skipped build: unsupported calls skipped fn leave (inline.goose:1:51)\nimport Hiss",
         "hiss: unsupported calls skipped fn leave (in build)",
         "emit_skip_reaches_caller_ok",
         false,

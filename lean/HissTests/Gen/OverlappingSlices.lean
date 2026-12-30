@@ -31,6 +31,10 @@ structure Tok where
   n : Int64
   deriving DecidableEq, Repr, Inhabited
 
+structure V where
+  s : Array UInt8
+  deriving DecidableEq, Repr, Inhabited
+
 def put (dst : Array UInt8) (src : Array UInt8) : Res (Array UInt8) := do
   let mut dst := dst
   dst := (← Hiss.set dst (0) (9))
