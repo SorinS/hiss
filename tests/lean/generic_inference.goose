@@ -6,6 +6,7 @@
 // CHECK: explicit_instances_apart_ok
 // CHECK: explicit_type_overload_name_ok
 // CHECK: explicit_same_name_templates_ok
+// CHECK: explicit_namespace_ok
 // CHECK: instance_names_ok
 // CHECK: literal_only_skip_ok
 // CHECK: two_types_skip_ok
@@ -143,6 +144,18 @@ fn explicit_multi_file_cases(dir: const u8[:]) {
     require(out[..], "let _h0 ← put__u8_8 b 1", "explicit_same_name_templates_ok");
     require(out[..], "let _h1 ← put__u8_8_2 b 2", "explicit_same_name_templates_ok");
     print("explicit_same_name_templates_ok");
+
+    // A call with type arguments calls the generic function of its own
+    // namespace's set (§11.1), not the first of its name hiss finds.
+    join_dir(dir, "gen_xa.goose", pa);
+    join_dir(dir, "gen_xb.goose", pb);
+    join_dir(dir, "gen_xc.goose", pm);
+    assert(write_file(pa[..], "namespace xa;\nfn pick<T>(x: T) -> i64 { return 1; }\n"));
+    assert(write_file(pb[..], "namespace xb;\nimport gen_xa;\nfn pick<T>(x: T) -> i64 { return 2; }\n"));
+    assert(write_file(pm[..], "namespace xa;\nimport gen_xb;\nfn use_pick(x: u8) -> i64 { return pick<u8>(x); }\n"));
+    run_follow(dir, pm[..], out);
+    require(out[..], "def pick__u8 (x : UInt8) : Int64 := Id.run do\n  return 1", "explicit_namespace_ok");
+    print("explicit_namespace_ok");
 }
 
 fn single_file_cases() {
