@@ -29,6 +29,11 @@
 // CHECK: immut_field_assign_skip_ok
 // CHECK: unres_qual_skip_ok
 // CHECK: buf_cap_skip_ok
+// CHECK: requires_clause_skip_ok
+// CHECK: requires_own_line_skip_ok
+// CHECK: requires_caller_skip_ok
+// CHECK: requires_mono_skip_ok
+// CHECK: requires_result_skip_ok
 // CHECK: global_var_skip_ok
 // CHECK: overload_ambiguous_skip_ok
 // CHECK: unknown_ident_skip_ok
@@ -228,6 +233,41 @@ fn main() {
         "-- hiss: skipped f: unsupported slice or buffer .cap",
         "slice or buffer .cap",
         "buf_cap_skip_ok",
+    );
+    // A `requires` clause is an assert run first in the body (goose_spec.md
+    // §7.17); a function without results kept it nowhere.
+    check_skip(
+        "fn f(x: i64) requires x > 0 { let y = 10 / x; }",
+        "-- hiss: skipped f: unsupported requires or ensures clause",
+        "requires or ensures clause",
+        "requires_clause_skip_ok",
+    );
+    check_skip(
+        "fn f(n: i64)\n    requires n > 0\n{}",
+        "-- hiss: skipped f: unsupported requires or ensures clause",
+        "requires or ensures clause",
+        "requires_own_line_skip_ok",
+    );
+    check_skip(
+        "fn g(n: i64) requires n > 0 { let y = 10 / n; } fn h(n: i64) -> i64 { g(n); return n; }",
+        "-- hiss: skipped h: unsupported calls skipped fn g",
+        "calls skipped fn g",
+        "requires_caller_skip_ok",
+    );
+    // A monomorphized copy keeps its template's clause.
+    check_skip(
+        "fn gen<T>(x: T, n: i64) requires n > 0 { let y = 10 / n; } fn use_gen(a: i64, n: i64) -> i64 { gen<i64>(a, n); return n; }",
+        "-- hiss: skipped gen__i64: unsupported requires or ensures clause",
+        "calls skipped fn gen__i64",
+        "requires_mono_skip_ok",
+    );
+    // With results, the clause is read with the result type, which no type
+    // parses.
+    check_skip(
+        "fn f(x: i64) -> i64 requires x > 0 { return 10 / x; }",
+        "-- hiss: skipped f: unsupported return type i64 requires x > 0 (",
+        "unsupported return type i64 requires x > 0 (in f)",
+        "requires_result_skip_ok",
     );
     check_skip(
         "var g_seq: u32 = 0; fn f() -> u32 { g_seq += 1; return g_seq; }",
