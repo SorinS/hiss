@@ -47,6 +47,8 @@ import HissTests.Gen.Views
 import HissTests.ViewsProps
 import HissTests.Gen.OverlappingSlices
 import HissTests.OverlappingSlicesProps
+import HissTests.Gen.TerminatingLoops
+import HissTests.TerminatingLoopsProps
 import HissTests.Gen.PlaceAssignments
 import HissTests.PlaceAssignmentsProps
 import HissTests.Gen.PlaceArguments
