@@ -1120,6 +1120,150 @@ def resizeCap {α : Type} {cap : Nat} (a : CapArray α cap) (n : Int64) (v : α)
     .error .outOfBounds
 
 -- ---------------------------------------------------------------------------
+-- Goose's standard library (docs/goose_spec.md §12): functions hiss writes a
+-- call of as one of these, where the call reaches std's. Each computes what
+-- std's Goose source does, in goose's stdlib/std.goose and stdlib/binary.goose.
+-- ---------------------------------------------------------------------------
+
+/-- `rotl(x, n)` of a `u32` (`docs/goose_spec.md` §12, std's `rotl`): `x`'s bits rotated
+left by `n`, a count of any integer type. std masks `n & 31` in `n`'s own type, which in
+two's complement is `n` modulo 32, so a negative count turns the other way (§6.1). -/
+def rotl32 {β : Type} [ShiftCount β] (x : UInt32) (n : β) : UInt32 :=
+  UInt32.ofBitVec (x.toBitVec.rotateLeft (Int.emod (ShiftCount.toIntCount n) 32).toNat)
+
+/-- `rotr(x, n)` of a `u32` (`docs/goose_spec.md` §12, std's `rotr`): `x`'s bits rotated
+right by `n` modulo 32, as `rotl32`. -/
+def rotr32 {β : Type} [ShiftCount β] (x : UInt32) (n : β) : UInt32 :=
+  UInt32.ofBitVec (x.toBitVec.rotateRight (Int.emod (ShiftCount.toIntCount n) 32).toNat)
+
+/-- `rotl(x, n)` of a `u64` (`docs/goose_spec.md` §12, std's `rotl`): `x`'s bits rotated
+left by `n` modulo 64, std's `n & 63`. -/
+def rotl64 {β : Type} [ShiftCount β] (x : UInt64) (n : β) : UInt64 :=
+  UInt64.ofBitVec (x.toBitVec.rotateLeft (Int.emod (ShiftCount.toIntCount n) 64).toNat)
+
+/-- `rotr(x, n)` of a `u64` (`docs/goose_spec.md` §12, std's `rotr`): `x`'s bits rotated
+right by `n` modulo 64. -/
+def rotr64 {β : Type} [ShiftCount β] (x : UInt64) (n : β) : UInt64 :=
+  UInt64.ofBitVec (x.toBitVec.rotateRight (Int.emod (ShiftCount.toIntCount n) 64).toNat)
+
+/-- `byte_swap(x)` of a `u16` (`docs/goose_spec.md` §12, std's `byte_swap`): its two bytes
+in the opposite order. -/
+def byte_swap16 (x : UInt16) : UInt16 :=
+  (x <<< 8) ||| (x >>> 8)
+
+/-- `byte_swap(x)` of a `u32` (`docs/goose_spec.md` §12, std's `byte_swap`): its four bytes
+in the opposite order. -/
+def byte_swap32 (x : UInt32) : UInt32 :=
+  (x <<< 24) ||| ((x &&& (0xFF00 : UInt32)) <<< 8) ||| ((x >>> 8) &&& (0xFF00 : UInt32)) ||| (x >>> 24)
+
+/-- `byte_swap(x)` of a `u64` (`docs/goose_spec.md` §12, std's `byte_swap`): its eight bytes
+in the opposite order. -/
+def byte_swap64 (x : UInt64) : UInt64 :=
+  ((byte_swap32 x.toUInt32).toUInt64 <<< 32) ||| (byte_swap32 (x >>> 32).toUInt32).toUInt64
+
+/-- `position(xs, v)` (`docs/goose_spec.md` §12, std's `position`): the first index `i`
+with `xs[i] == v`, `-1` if there is none. -/
+def position {α : Type} [BEq α] (xs : Array α) (v : α) : Int64 :=
+  match xs.findIdx? (· == v) with
+  | some i => Int64.ofNat i
+  | none => -1
+
+/-- The first `i` from `i` on with `xs[i..i + sub.len] == sub`, `-1` if none: the loop of
+std's `find` (`docs/goose_spec.md` §12), `fuel` bounding its trips. -/
+def findFrom {α : Type} [BEq α] (xs sub : Array α) (i : Nat) : Nat → Int64
+  | 0 => -1
+  | fuel + 1 =>
+      if i + sub.size ≤ xs.size then
+        if xs.extract i (i + sub.size) == sub then Int64.ofNat i else findFrom xs sub (i + 1) fuel
+      else
+        -1
+
+/-- `find(xs, sub)` (`docs/goose_spec.md` §12, std's `find`): the index of the first
+occurrence of `sub` in `xs`, `0` for an empty `sub`, `-1` if there is none. -/
+def find {α : Type} [BEq α] (xs sub : Array α) : Int64 :=
+  if sub.size = 0 then 0 else findFrom xs sub 0 (xs.size + 1)
+
+/-- The last `i` below `i` with `xs[i..i + sub.len] == sub`, `-1` if none: the loop of
+std's `rfind` (`docs/goose_spec.md` §12). -/
+def rfindFrom {α : Type} [BEq α] (xs sub : Array α) : Nat → Int64
+  | 0 => -1
+  | i + 1 => if xs.extract i (i + sub.size) == sub then Int64.ofNat i else rfindFrom xs sub i
+
+/-- `rfind(xs, sub)` (`docs/goose_spec.md` §12, std's `rfind`): the index of the last
+occurrence of `sub` in `xs`, `xs.len` for an empty `sub`, `-1` if there is none. -/
+def rfind {α : Type} [BEq α] (xs sub : Array α) : Int64 :=
+  if sub.size = 0 then Int64.ofNat xs.size
+  else if xs.size < sub.size then -1
+  else rfindFrom xs sub (xs.size - sub.size + 1)
+
+/-- `starts_with(xs, p)` (`docs/goose_spec.md` §12, std's `starts_with`): whether `xs`
+begins with `p`. -/
+def starts_with {α : Type} [BEq α] (xs p : Array α) : Bool :=
+  decide (p.size ≤ xs.size) && xs.extract 0 p.size == p
+
+/-- `ends_with(xs, p)` (`docs/goose_spec.md` §12, std's `ends_with`): whether `xs` ends
+with `p`. -/
+def ends_with {α : Type} [BEq α] (xs p : Array α) : Bool :=
+  decide (p.size ≤ xs.size) && xs.extract (xs.size - p.size) xs.size == p
+
+/-- The comparison of `a` and `b` from byte `i` on, `fuel` bounding its trips: std's
+`compare` loop (`docs/goose_spec.md` §12), then the shorter first. -/
+def compareBytesFrom (a b : Array UInt8) (i : Nat) : Nat → Int64
+  | 0 => if a.size < b.size then -1 else if b.size < a.size then 1 else 0
+  | fuel + 1 =>
+      if h : i < a.size ∧ i < b.size then
+        if a[i] < b[i] then -1 else if b[i] < a[i] then 1 else compareBytesFrom a b (i + 1) fuel
+      else if a.size < b.size then -1 else if b.size < a.size then 1 else 0
+
+/-- `compare(a, b)` (`docs/goose_spec.md` §12, std's `compare`): bytewise lexicographic
+order, `-1`, `0` or `1`, a prefix before what it begins. Not `Hiss.compare`: with `Hiss` open,
+a pattern would take `compare` for that and Lean's `compare`. -/
+def compare_bytes (a b : Array UInt8) : Int64 :=
+  compareBytesFrom a b 0 (Nat.min a.size b.size)
+
+/-- `binary::u16le(data, at)` (`docs/goose_spec.md` §12, §10.4, std's `binary`): the
+little-endian `u16` at `at`, `data[at]` and `data[at + 1]` each bounds-checked. -/
+def binary_u16le (data : Array UInt8) (pos : Int64) : Res UInt16 := do
+  let lo ← Hiss.get data pos
+  let hi ← Hiss.get data (pos + 1)
+  return lo.toUInt16 ||| (hi.toUInt16 <<< 8)
+
+/-- `binary::u32le(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u16le`s, at `at`
+and `at + 2`. -/
+def binary_u32le (data : Array UInt8) (pos : Int64) : Res UInt32 := do
+  let lo ← binary_u16le data pos
+  let hi ← binary_u16le data (pos + 2)
+  return lo.toUInt32 ||| (hi.toUInt32 <<< 16)
+
+/-- `binary::u64le(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u32le`s, at `at`
+and `at + 4`. -/
+def binary_u64le (data : Array UInt8) (pos : Int64) : Res UInt64 := do
+  let lo ← binary_u32le data pos
+  let hi ← binary_u32le data (pos + 4)
+  return lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+
+/-- `binary::u16be(data, at)` (`docs/goose_spec.md` §12, §10.4): the big-endian `u16` at
+`at`, `data[at]` and `data[at + 1]` each bounds-checked. -/
+def binary_u16be (data : Array UInt8) (pos : Int64) : Res UInt16 := do
+  let hi ← Hiss.get data pos
+  let lo ← Hiss.get data (pos + 1)
+  return (hi.toUInt16 <<< 8) ||| lo.toUInt16
+
+/-- `binary::u32be(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u16be`s, at `at`
+and `at + 2`. -/
+def binary_u32be (data : Array UInt8) (pos : Int64) : Res UInt32 := do
+  let hi ← binary_u16be data pos
+  let lo ← binary_u16be data (pos + 2)
+  return (hi.toUInt32 <<< 16) ||| lo.toUInt32
+
+/-- `binary::u64be(data, at)` (`docs/goose_spec.md` §12, §10.4): two `u32be`s, at `at`
+and `at + 4`. -/
+def binary_u64be (data : Array UInt8) (pos : Int64) : Res UInt64 := do
+  let hi ← binary_u32be data pos
+  let lo ← binary_u32be data (pos + 4)
+  return (hi.toUInt64 <<< 32) ||| lo.toUInt64
+
+-- ---------------------------------------------------------------------------
 -- Reusable Int64, Res, division, and shift-count lemmas
 -- ---------------------------------------------------------------------------
 

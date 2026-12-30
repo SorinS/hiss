@@ -1516,9 +1516,9 @@ fn write_call_stmt(
         }
     if write_mut_ref_rebind_call(db, st, ec, node_id, "", true, depth, out) { return; }
     let pidx = find_plan_by_node(db, st, node_id);
-    let bname = if k == AstKind.CallExpr && pidx < 0 { lean_scalar_builtin_name(name) } else { "" };
-    let monadic = is_abort_callee_node(db, st, node_id)
-        || bname == "Hiss.div_euclid" || bname == "Hiss.rem" || bname == "Hiss.abort";
+    let scalar = if k == AstKind.CallExpr && pidx < 0 { lean_scalar_builtin_name(name) } else { "" };
+    let bname = if scalar.len == 0 && pidx < 0 { lean_std_pure_name(db, node_id) } else { scalar };
+    let monadic = is_abort_callee_node(db, st, node_id) || is_monadic_builtin(bname);
     var call_args: u8[>..] = [];
     var child = db.nodes[node_id].first;
     for step in db.nodes.len {

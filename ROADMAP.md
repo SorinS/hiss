@@ -38,6 +38,9 @@
 - [x] `extern fn` as `opaque` declarations without axioms: `extern pure fn`
   noncomputable, others `IO` actions under `--io`, `extern "lib" { ... }`
   members alike.
+- [x] Calls into goose's std, where they reach std's function, as `Hiss`
+  models: `rotl`, `rotr`, `byte_swap`, `position`, `find`, `rfind`,
+  `starts_with`, `ends_with`, `compare` and binary's readers.
 - [ ] Recursion termination/fuel modes (`termination_by` / explicit `fuel`)
   and `coro fn` lowering.
 

@@ -568,6 +568,7 @@ fn prepare_and_analyze_db(
     cfg.follow_imports = opts.follow_imports;
     cfg.bounded_loops = opts.bounded_loops;
     build_hir(cdb, cfg);
+    st.closed_world = program_reads_all_imports(cdb);
     var mono_templates: i32[>..] = [];
     var mono_nodes:     i32[>..] = [];
     monomorphize_generics(cdb, mono_templates, mono_nodes);

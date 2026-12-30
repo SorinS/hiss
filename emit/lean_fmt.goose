@@ -134,6 +134,42 @@ fn lean_scalar_builtin_name(name: const u8[:]) -> const u8[:] {
     return "";
 }
 
+// The Hiss model a call into std is written as, a call or a method call
+// the sema took for one (sema/aborts.goose check_std_pure_call): by the
+// type of the first argument where std overloads the name (`rotl`, `rotr`,
+// `byte_swap`); "" for another name.
+fn lean_std_pure_name(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    let bare = strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+    let home = std_pure_model_ns(bare);
+    guard home != "-" else { return ""; }
+    let a0 = db.nodes[node_id].first;
+    let t0 = if a0 >= 0 { db.nodes[a0].ty_kind } else { TyKind.Unknown };
+    let wide = t0 == TyKind.U64;
+    if bare == "rotl" { return if wide { "Hiss.rotl64" } else { "Hiss.rotl32" }; }
+    if bare == "rotr" { return if wide { "Hiss.rotr64" } else { "Hiss.rotr32" }; }
+    if bare == "byte_swap" {
+        return if wide { "Hiss.byte_swap64" } else if t0 == TyKind.U16 { "Hiss.byte_swap16" } else { "Hiss.byte_swap32" };
+    }
+    if bare == "u16be" { return "Hiss.binary_u16be"; }
+    if bare == "u32be" { return "Hiss.binary_u32be"; }
+    if bare == "u64be" { return "Hiss.binary_u64be"; }
+    if bare == "u16le" { return "Hiss.binary_u16le"; }
+    if bare == "u32le" { return "Hiss.binary_u32le"; }
+    if bare == "u64le" { return "Hiss.binary_u64le"; }
+    if bare == "position" { return "Hiss.position"; }
+    if bare == "find" { return "Hiss.find"; }
+    if bare == "rfind" { return "Hiss.rfind"; }
+    if bare == "starts_with" { return "Hiss.starts_with"; }
+    if bare == "ends_with" { return "Hiss.ends_with"; }
+    return "Hiss.compare_bytes";
+}
+
+// Whether a std model gives a `Res`: binary's readers abort on a position
+// out of bounds.
+fn lean_std_pure_aborts(bname: const u8[:]) -> bool {
+    return slice_starts_with(bname, "Hiss.binary_");
+}
+
 // Every name Lean 4 reads as a keyword, which an identifier must quote as
 // «name»: the identifier-like tokens of Lean v4.37.1's token table with
 // `import Lean`, a superset of what a generated module (`import Hiss`) sees,
