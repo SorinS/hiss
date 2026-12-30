@@ -426,22 +426,23 @@ recursive fn declares_outside(db: const CompilerDb&, node_id: i32, skip: i32, na
 }
 
 // The variables a loop written as a recursion takes and gives back: those
-// it writes (collect_written_names) that are declared outside it. false
-// where one it writes is declared both inside and out, or nowhere in the
-// function.
+// it writes (collect_written_names) that are declared outside it, a global
+// the function takes among them (plan_globals). false where one it writes
+// is declared both inside and out, or nowhere in the function.
 fn loop_state_vars(
-    db:      const CompilerDb&,
-    st:      const AnalysisState&,
-    fn_node: i32,
-    loop_n:  i32,
-    out:     u8[..64][>..]&,
+    db:       const CompilerDb&,
+    st:       const AnalysisState&,
+    fn_node:  i32,
+    plan_idx: i32,
+    loop_n:   i32,
+    out:      u8[..64][>..]&,
 ) -> bool {
     out.clear();
     var names: u8[..64][>..] = [];
     collect_written_names(db, st, loop_n, names);
     for nm in names {
         let inner = subtree_declares_name(db, loop_n, nm[..]);
-        let outer = declares_outside(db, fn_node, loop_n, nm[..]);
+        let outer = declares_outside(db, fn_node, loop_n, nm[..]) || plan_takes_global_named(db, st, plan_idx, nm[..]);
         if inner {
             guard !outer else { return false; }
             continue;

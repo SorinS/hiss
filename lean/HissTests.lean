@@ -55,3 +55,5 @@ import HissTests.Gen.PlaceAssignments
 import HissTests.PlaceAssignmentsProps
 import HissTests.Gen.PlaceArguments
 import HissTests.PlaceArgumentsProps
+import HissTests.Gen.GlobalState
+import HissTests.GlobalStateProps

@@ -238,10 +238,11 @@ fn main() {
         "requires or ensures clause",
         "requires_clause_skip_ok",
     );
+    // A global a thread_fn uses is not threaded (tests/lean/global_state.goose).
     check_skip(
-        "var g_seq: u32 = 0; fn f() -> u32 { g_seq += 1; return g_seq; }",
-        "-- hiss: skipped f: unsupported assignment to global mutable variable g_seq",
-        "assignment to global mutable variable g_seq",
+        "var g_seq: u32 = 0; thread_fn w() { g_seq += 1; } fn f() -> u32 { g_seq += 1; return g_seq; }",
+        "-- hiss: skipped f: unsupported assignment to global mutable variable g_seq: used by thread_fn w",
+        "assignment to global mutable variable g_seq: used by thread_fn w",
         "global_var_skip_ok",
     );
     check_skip(

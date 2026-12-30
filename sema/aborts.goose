@@ -54,6 +54,13 @@ const NODE_ABORT_UNKNOWN: u8 = 0;
 const NODE_ABORT_PURE:    u8 = 1;
 const NODE_ABORT_MAY:     u8 = 2;
 
+// A `var` global of the program (plan_globals): its symbol, and why hiss
+// does not thread it through the functions that use it ("" if it does).
+struct GlobalVar {
+    sym: i32       = -1,
+    why: u8[..256] = [],
+}
+
 struct AnalysisState {
     plans:       FnPlan[>..]&,
     callees:     i32[>..]&,
@@ -65,8 +72,15 @@ struct AnalysisState {
     // Locals hiss reads out of the storage they name at each use
     // (plan_views), and for each node that binds, assigns or reads one,
     // its index in views (-1 for any other node).
-    views:          ViewLocal[>..]&,
-    node_view:      i32[>..]&,
+    views:     ViewLocal[>..]&,
+    node_view: i32[>..]&,
+    // The program's `var` globals (plan_globals), and for each plan, a bit
+    // a global for those it uses, its own body or a callee, and for those
+    // it writes: g_words words a plan.
+    gvars:          GlobalVar[>..]&,
+    g_uses:         u64[>..]&,
+    g_writes:       u64[>..]&,
+    g_words:        i64  = 0,
     debug_mode:     bool = false,
     bounded_loops:  bool = false,
     record_callees: bool = true,
@@ -734,6 +748,17 @@ fn collect_decl_skips(db: const CompilerDb&, st: const AnalysisState&, out: Decl
                 let bad, at = type_decl_problem(db, cur, why);
                 let kw = if k == AstKind.StructDecl { "struct" } else if k == AstKind.EnumDecl { "enum" } else { "type" };
                 if bad { push_decl_skip(db, kw, cur, at, why[..], out); }
+            } else if k == AstKind.LetDecl && is_var_global_sym(db, sym) {
+                let g = gvar_index(st, sym);
+                if !gvar_threaded(st, g) {
+                    why.clear();
+                    reason_push(why, "global mutable variable");
+                    if g >= 0 {
+                        reason_push(why, ": ");
+                        reason_push(why, st.gvars[g].why[..]);
+                    }
+                    push_decl_skip(db, "var", cur, cur, why[..], out);
+                }
             } else if (k == AstKind.ConstDecl || k == AstKind.LetDecl) && sym >= 0 && sym < db.symbols.len && !const_is_declared(db, sym) {
                 stack.clear();
                 let _, at = const_problem(db, sym, st.debug_mode, stack, why);
@@ -2268,6 +2293,8 @@ recursive fn expr_lowers(db: const CompilerDb&, st: const AnalysisState&, node_i
     if k == AstKind.IfExpr || k == AstKind.MatchStmt || k == AstKind.BlockExpr || k == AstKind.Block || k == AstKind.SliceExpr { return true; }
     if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
         if mut_ref_call_params(db, st, node_id) >= 0 || trim_ascii_ws(text_of(db, db.nodes[node_id].span)) == "pop" { return true; }
+        let gc = global_callee(db, st, node_id);
+        if gc >= 0 && plan_global_out_count(st, gc) > 0 { return true; }
     }
     var child = db.nodes[node_id].first;
     for step in db.nodes.len {
@@ -2550,6 +2577,9 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
             return;
         }
     }
+    if plan_global_count(st, callee_idx) > 0 && !is_buf_method_call(db, node_id) && !check_global_alias_args(db, st, st.plans[plan_idx], node_id, callee_idx) {
+        return;
+    }
     if call_needs_fit(db, st, node_id) { st.plans[plan_idx].may_abort = true; }
     if st.record_callees {
         st.callees.push(callee_idx);
@@ -2801,28 +2831,12 @@ fn compound_problem(db: const CompilerDb&, node_id: i32, debug: bool) -> const u
     return if ok { "" } else { "compound assignment to a value hiss does not take for a number: " };
 }
 
-// The global variable an assignment the sema flagged (ASSIGN_FLAG_GLOBAL)
-// writes: the first of its targets' roots that names one.
-fn global_target_name(db: const CompilerDb&, lhs: const u8[:], file_id: i32) -> const u8[:] {
-    var rest = lhs;
-    for step in inc_i64(lhs.len) {
-        let part, tail, has_comma = split_at_str(rest, ",");
-        let root = place_root_name(part);
-        let sym = find_symbol_in_file(db, file_id, root);
-        if sym >= 0 && sym < db.symbols.len && db.symbols[sym].is_var { return root; }
-        if !has_comma { break; }
-        rest = tail;
-    }
-    return place_root_name(lhs);
-}
-
 fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
     let op = db.nodes[node_id].op_tok;
     let sp = db.nodes[node_id].span;
     if op == TOK_REBIND { mark_skip(plan, "reference rebind .=", sp); return false; }
     let lhs = trim_ascii_ws(text_of(db, sp));
-    if (db.nodes[node_id].flags & ASSIGN_FLAG_GLOBAL) != 0 {
-        mark_skip_callee(plan, "assignment to global mutable variable ", global_target_name(db, lhs, sp.file_id), sp);
+    if (db.nodes[node_id].flags & ASSIGN_FLAG_GLOBAL) != 0 && !check_global_assign(db, st, plan, node_id) {
         return false;
     }
     if (db.nodes[node_id].flags & ASSIGN_FLAG_IMMUT) != 0 {
@@ -3535,6 +3549,7 @@ recursive fn subtree_writes_root(
     if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && call_writes_through_mut_ref(db, st, node_id, name) {
         return true;
     }
+    if call_global_named(db, st, node_id, name, true) { return true; }
     if k == AstKind.ForStmt {
         let binder = for_ref_binder(db, node_id);
         let iter_n = db.nodes[node_id].first;
@@ -3576,7 +3591,10 @@ recursive fn collect_written_names(db: const CompilerDb&, st: const AnalysisStat
     if k == AstKind.UfcsCallExpr && is_buf_ufcs_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) {
         push_place_root(db, db.nodes[node_id].first, out);
     }
-    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr { push_mut_ref_arg_roots(db, st, node_id, out); }
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        push_mut_ref_arg_roots(db, st, node_id, out);
+        push_call_global_writes(db, st, node_id, out);
+    }
     if k == AstKind.ForStmt {
         let binder = for_ref_binder(db, node_id);
         let iter_n = db.nodes[node_id].first;
@@ -3691,6 +3709,7 @@ recursive fn subtree_reads_name(db: const CompilerDb&, st: const AnalysisState&,
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
     let k = db.nodes[node_id].kind;
     if k == AstKind.Ident { return trim_ascii_ws(text_of(db, db.nodes[node_id].span)) == name || view_reads_root(st, node_id, name); }
+    if call_global_named(db, st, node_id, name, false) { return true; }
     var p = if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr { mut_ref_call_params(db, st, node_id) } else { -1 };
     var child = db.nodes[node_id].first;
     for step in db.nodes.len {
@@ -4361,6 +4380,7 @@ recursive fn subtree_writes_place(
     if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && call_arg_writes_place(db, st, node_id, path, mode) {
         return true;
     }
+    if call_global_named(db, st, node_id, place_root_text(path), true) { return true; }
     if k == AstKind.ForStmt {
         if !is_resize_mode(mode) && for_ref_writes_place(db, st, node_id, path) { return true; }
         // The body's name is the binder's, not the variable's.
@@ -5406,6 +5426,7 @@ fn check_let_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&
         mark_skip(plan, "reference rebind .=", sp);
         return false;
     }
+    if !check_global_ref_let(db, st, plan, node_id) { return false; }
     let ann = trim_ascii_ws(text_of(db, db.nodes[node_id].aux_span));
     if ann.len > 0 {
         let td = parse_type_desc(db, ann, db.nodes[node_id].aux_span.file_id);
@@ -5569,10 +5590,7 @@ fn check_ident_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
         return false;
     }
     if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym {
-        if db.symbols[sym].is_var {
-            mark_skip_callee(plan, "global mutable variable ", txt, sp);
-            return false;
-        }
+        if db.symbols[sym].is_var { return check_global_ident(db, st, plan, node_id, sym, txt); }
         if !const_is_declared(db, sym) {
             mark_skip_const(db, st, plan, sym, txt, sp);
             return false;
@@ -5849,6 +5867,7 @@ fn check_block_length(db: const CompilerDb&, plan: FnPlan&, node_id: i32) -> boo
 recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     guard node_id >= 0 && node_id < db.nodes.len else { return; }
     guard !st.plans[plan_idx].skipped else { return; }
+    if node_id == st.plans[plan_idx].body_node && !check_plan_globals(db, st, plan_idx) { return; }
     if check_unsupported_kind(db, st.plans[plan_idx], node_id) { return; }
     if !check_node_constraints(db, st, st.plans[plan_idx], node_id) { return; }
     let k = db.nodes[node_id].kind;
@@ -6436,6 +6455,645 @@ fn node_may_abort(db: const CompilerDb&, st: const AnalysisState&, node_id: i32)
     return false;
 }
 
+// --- Global mutable variables (goose_spec.md §11.1) -------------------
+//
+// A `var` global is a variable of the program's outermost scope, which a
+// function may read and write. hiss threads one through the functions that
+// use it, in their own bodies or in the functions they call
+// (plan_globals): such a function takes the global as a parameter after
+// its own, and one it writes it also gives back, after its results and
+// mutable references, as it gives back a mutable reference parameter. A
+// call passes the caller's value and binds what comes back. A global is
+// threaded where its value is Goose's: the program starts it at its
+// initializer's value, which the module declares (`def counter'init`),
+// and no thread_fn and no global's initializer touches it. Its type holds
+// no array, slice or reference, so nothing views it but a reference
+// argument, which the call checks (check_global_alias_args).
+
+// The index in st.gvars of a symbol that is a `var` global, or -1.
+fn gvar_index(st: const AnalysisState&, sym: i32) -> i32 {
+    guard sym >= 0 else { return -1; }
+    for i in st.gvars.len {
+        if st.gvars[i].sym == sym { return i as i32; }
+    }
+    return -1;
+}
+
+// Whether hiss threads the global at index `g` (gvar_problem).
+fn gvar_threaded(st: const AnalysisState&, g: i32) -> bool {
+    return g >= 0 && g < st.gvars.len && st.gvars[g].why.len == 0;
+}
+
+// A global's name without its namespace, as the functions that use it
+// write it and as hiss binds it.
+fn global_leaf(db: const CompilerDb&, sym: i32) -> const u8[:] {
+    return text_of(db, global_leaf_span(db, sym));
+}
+
+fn gvar_word(st: const AnalysisState&, pidx: i32, g: i32) -> i64 {
+    return add_i64(pidx * st.g_words, g / 64);
+}
+
+fn gvar_bit(g: i32) -> u64 {
+    return (1 as u64) << ((g % 64) as u64);
+}
+
+// Whether the plan uses the global at index `g`: reads or writes it, in its
+// body or in a function it calls.
+fn plan_uses_global(st: const AnalysisState&, pidx: i32, g: i32) -> bool {
+    guard st.g_words > 0 && pidx >= 0 && pidx < st.plans.len && g >= 0 && g < st.gvars.len else { return false; }
+    return (st.g_uses[gvar_word(st, pidx, g)] & gvar_bit(g)) != 0;
+}
+
+// Whether the plan writes the global at index `g`, in its body or in a
+// function it calls.
+fn plan_writes_global(st: const AnalysisState&, pidx: i32, g: i32) -> bool {
+    guard st.g_words > 0 && pidx >= 0 && pidx < st.plans.len && g >= 0 && g < st.gvars.len else { return false; }
+    return (st.g_writes[gvar_word(st, pidx, g)] & gvar_bit(g)) != 0;
+}
+
+// How many globals the plan takes as parameters (plan_uses_global).
+fn plan_global_count(st: const AnalysisState&, pidx: i32) -> i32 {
+    var n: i32 = 0;
+    for g in st.gvars.len {
+        if plan_uses_global(st, pidx, g as i32) { n = inc_i32(n); }
+    }
+    return n;
+}
+
+// How many globals the plan gives back (plan_writes_global).
+fn plan_global_out_count(st: const AnalysisState&, pidx: i32) -> i32 {
+    var n: i32 = 0;
+    for g in st.gvars.len {
+        if plan_writes_global(st, pidx, g as i32) { n = inc_i32(n); }
+    }
+    return n;
+}
+
+// The values a call of the plan gives back besides its results: its
+// mutable reference parameters, then the globals it writes.
+fn plan_out_count(st: const AnalysisState&, pidx: i32) -> i32 {
+    guard pidx >= 0 && pidx < st.plans.len else { return 0; }
+    return add_i32(st.plans[pidx].mut_ref_count, plan_global_out_count(st, pidx));
+}
+
+// What the call `node_id` of the plan `pidx` gives back besides its
+// results (plan_out_count): a buffer method's plan, found by name, threads
+// no globals (is_buf_method_call).
+fn call_out_count(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, pidx: i32) -> i32 {
+    guard pidx >= 0 && pidx < st.plans.len else { return 0; }
+    return if is_buf_method_call(db, node_id) { st.plans[pidx].mut_ref_count } else { plan_out_count(st, pidx) };
+}
+
+fn set_global_use(st: AnalysisState&, pidx: i32, g: i32, writes: bool) {
+    guard g >= 0 && st.g_words > 0 else { return; }
+    let w = gvar_word(st, pidx, g);
+    st.g_uses[w] = st.g_uses[w] | gvar_bit(g);
+    if writes { st.g_writes[w] = st.g_writes[w] | gvar_bit(g); }
+}
+
+// The global an identifier names, as an index into st.gvars, or -1: the
+// symbol the HIR pass resolved it to, or, where it did not resolve names
+// (a monomorphized copy, a parameter's default, which names no local,
+// goose_spec.md §7.1: `by_name`), the global of its name.
+fn ident_gvar(db: const CompilerDb&, st: const AnalysisState&, pidx: i32, node_id: i32, by_name: bool = false) -> i32 {
+    guard node_id >= 0 && node_id < db.nodes.len && db.nodes[node_id].kind == AstKind.Ident else { return -1; }
+    var sym = db.nodes[node_id].ref_sym;
+    if sym < 0 && (by_name || (pidx >= 0 && st.plans[pidx].is_mono)) {
+        let sp = db.nodes[node_id].span;
+        sym = find_symbol_in_file(db, sp.file_id, trim_ascii_ws(text_of(db, sp)));
+    }
+    return gvar_index(st, sym);
+}
+
+// The globals an assignment's targets are rooted at, which no declaration
+// in scope at it takes (`counter += 1`, `gp.x = 3`), recorded as written.
+fn mark_assign_globals(db: const CompilerDb&, st: AnalysisState&, pidx: i32, node_id: i32) {
+    let lhs = text_of(db, db.nodes[node_id].span);
+    let fid = db.nodes[node_id].span.file_id;
+    var at: i64 = 0;
+    for step in inc_i64(lhs.len) {
+        guard at <= lhs.len else { break; }
+        let root, _, next = next_assign_target(lhs, at);
+        if root.len > 0 && decl_in_scope(db, node_id, root) < 0 {
+            set_global_use(st, pidx, gvar_index(st, find_symbol_in_file(db, fid, root)), true);
+        }
+        at = next;
+    }
+}
+
+// The body of a function, whether or not check_fn_header has looked at it.
+fn fn_body_of(db: const CompilerDb&, fn_node: i32) -> i32 {
+    var child = db.nodes[fn_node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if db.nodes[child].kind == AstKind.Block { return child; }
+        child = db.nodes[child].next;
+    }
+    return -1;
+}
+
+// A buffer method on a growable or limited array (`xs.push(v)`,
+// goose_spec.md §4.2), which hiss writes as one (emit/lean.goose,
+// is_buf_recv_node), not as a call of a function of its name, which
+// find_plan_by_node may find by name alone.
+fn is_buf_method_call(db: const CompilerDb&, node_id: i32) -> bool {
+    guard db.nodes[node_id].kind == AstKind.UfcsCallExpr && is_buf_ufcs_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) else { return false; }
+    let recv = db.nodes[node_id].first;
+    guard recv >= 0 && recv < db.nodes.len else { return false; }
+    let tk = db.nodes[recv].ty_kind;
+    return tk == TyKind.ByteBuf || tk == TyKind.GrowVec || tk == TyKind.GrowShrinkVec || tk == TyKind.BoundedVec
+        || (db.nodes[recv].flags & IDENT_FLAG_BUF) != 0;
+}
+
+// What a call adds to the globals of plan `pidx`: its callee (onto
+// `callees`); the roots of the places it gives to mutable parameters,
+// written; and the defaults it leaves out, which are evaluated at it
+// (goose_spec.md §7.1).
+fn scan_call_globals(db: const CompilerDb&, st: AnalysisState&, pidx: i32, call: i32, callees: i32[>..]&) {
+    guard !is_buf_method_call(db, call) else { return; }
+    let c = find_plan_by_node(db, st, call);
+    guard c >= 0 && c < st.plans.len else { return; }
+    callees.push(c);
+    let argc = count_call_args(db, call);
+    var p = db.nodes[st.plans[c].fn_node].first;
+    var a = db.nodes[call].first;
+    var pi: i32 = 0;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len else { break; }
+        if db.nodes[p].kind == AstKind.ParamDecl {
+            if pi < argc && a >= 0 && is_mut_ref_param_node(db, p) {
+                set_global_use(st, pidx, ident_gvar(db, st, pidx, mut_arg_root(db, a)), true);
+            }
+            if pi >= argc && db.nodes[p].first >= 0 { scan_globals(db, st, pidx, db.nodes[p].first, callees, true); }
+            pi = inc_i32(pi);
+            if a >= 0 { a = db.nodes[a].next; }
+        }
+        p = db.nodes[p].next;
+    }
+}
+
+// Records in plan `pidx`'s bits the globals a subtree of its body names,
+// and those it writes: the root of an assignment target, of a buffer
+// method's receiver, of a `for &x` loop's array, of a place given to a
+// mutable parameter. Each function it calls goes onto `callees`. A
+// default's names are found `by_name` (ident_gvar).
+recursive fn scan_globals(db: const CompilerDb&, st: AnalysisState&, pidx: i32, node_id: i32, callees: i32[>..]&, by_name: bool = false) {
+    guard node_id >= 0 && node_id < db.nodes.len else { return; }
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.Ident { set_global_use(st, pidx, ident_gvar(db, st, pidx, node_id, by_name), false); }
+    if k == AstKind.AssignStmt { mark_assign_globals(db, st, pidx, node_id); }
+    if k == AstKind.UfcsCallExpr && is_buf_ufcs_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) {
+        set_global_use(st, pidx, ident_gvar(db, st, pidx, place_root(db, db.nodes[node_id].first)), true);
+    }
+    if k == AstKind.ForStmt && for_ref_binder(db, node_id).len > 0 {
+        set_global_use(st, pidx, ident_gvar(db, st, pidx, place_root(db, db.nodes[node_id].first)), true);
+    }
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr { scan_call_globals(db, st, pidx, node_id, callees); }
+    var child = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        scan_globals(db, st, pidx, child, callees, by_name);
+        child = db.nodes[child].next;
+    }
+}
+
+fn is_thread_fn_plan(db: const CompilerDb&, st: const AnalysisState&, pidx: i32) -> bool {
+    return (db.nodes[st.plans[pidx].fn_node].mod_flags & FN_MOD_THREAD_FN) != 0;
+}
+
+// The `var` globals of the program, declared at the top of a file.
+fn collect_gvars(db: const CompilerDb&, st: AnalysisState&) {
+    st.gvars.clear();
+    for i in db.symbols.len {
+        guard is_var_global_sym(db, i as i32) else { continue; }
+        let decl = db.symbols[i].decl_node;
+        guard decl >= 0 && decl < db.nodes.len && db.nodes[decl].kind == AstKind.LetDecl else { continue; }
+        let parent = db.nodes[decl].parent;
+        guard parent >= 0 && parent < db.nodes.len && db.nodes[parent].kind == AstKind.Module else { continue; }
+        st.gvars.push(GlobalVar { sym: i as i32 });
+    }
+}
+
+// The functions the initializers of the program's globals call
+// (goose_spec.md §11.1: they run before `main`), onto `out`; a global an
+// initializer gives to a mutable parameter is written then, and marked so.
+recursive fn scan_init_calls(db: const CompilerDb&, st: AnalysisState&, node_id: i32, out: i32[>..]&) {
+    guard node_id >= 0 && node_id < db.nodes.len else { return; }
+    let k = db.nodes[node_id].kind;
+    if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && !is_buf_method_call(db, node_id) {
+        let c = find_plan_by_node(db, st, node_id);
+        if c >= 0 && c < st.plans.len {
+            out.push(c);
+            var p = db.nodes[st.plans[c].fn_node].first;
+            var a = db.nodes[node_id].first;
+            for step in db.nodes.len {
+                guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
+                let g = ident_gvar(db, st, -1, mut_arg_root(db, a));
+                if g >= 0 && is_mut_ref_param_node(db, p) && st.gvars[g].why.len == 0 {
+                    copy_bounded_str(st.gvars[g].why, "written while the globals are initialized");
+                }
+                p = db.nodes[p].next;
+                a = db.nodes[a].next;
+            }
+        }
+    }
+    var child = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        scan_init_calls(db, st, child, out);
+        child = db.nodes[child].next;
+    }
+}
+
+fn collect_init_calls(db: const CompilerDb&, st: AnalysisState&, out: i32[>..]&) {
+    for fi in db.files.len {
+        let mod_id = db.files[fi].root_node;
+        guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
+        var cur = db.nodes[mod_id].first;
+        for step in db.nodes.len {
+            guard cur >= 0 && cur < db.nodes.len else { break; }
+            let k = db.nodes[cur].kind;
+            if k == AstKind.ConstDecl || k == AstKind.LetDecl { scan_init_calls(db, st, db.nodes[cur].first, out); }
+            cur = db.nodes[cur].next;
+        }
+    }
+}
+
+// Each plan's callees, as plan_globals found them: `starts` and `counts`
+// into `list`.
+struct GlobalCalls {
+    starts: i32[>..]&,
+    counts: i32[>..]&,
+    list:   i32[>..]&,
+}
+
+// Scans the bodies of the plans on `work`, and of the functions they call,
+// for the globals they name (scan_globals).
+fn scan_plan_bodies(db: const CompilerDb&, st: AnalysisState&, work: i32[>..]&, gc: GlobalCalls&) {
+    var done: bool[>..] = [];
+    for i in st.plans.len { done.push(false); }
+    var head: i64 = 0;
+    for step in add_i64(add_i64(st.plans.len, db.nodes.len), 1) {
+        guard head < work.len else { break; }
+        let p = work[head];
+        head = inc_i64(head);
+        guard p >= 0 && p < st.plans.len && !done[p] else { continue; }
+        done[p] = true;
+        gc.starts[p] = gc.list.len as i32;
+        let body = fn_body_of(db, st.plans[p].fn_node);
+        if body >= 0 { scan_globals(db, st, p, body, gc.list); }
+        gc.counts[p] = sub_i32(gc.list.len as i32, gc.starts[p]);
+        for k in gc.counts[p] {
+            let c = gc.list[add_i32(gc.starts[p], k)];
+            if !done[c] { work.push(c); }
+        }
+    }
+}
+
+// Each plan's globals take in its callees' (plan_uses_global and
+// plan_writes_global say what its body or a function it calls does), to a
+// fixed point.
+fn close_plan_globals(st: AnalysisState&, gc: const GlobalCalls&) {
+    for round in add_i64(st.plans.len, 2) {
+        var changed = false;
+        for p in st.plans.len {
+            for k in gc.counts[p] {
+                let c = gc.list[add_i32(gc.starts[p], k)];
+                for w in st.g_words {
+                    let pw = add_i64(p * st.g_words, w);
+                    let cw = add_i64(c * st.g_words, w);
+                    let u = st.g_uses[pw] | st.g_uses[cw];
+                    let wr = st.g_writes[pw] | st.g_writes[cw];
+                    if u != st.g_uses[pw] || wr != st.g_writes[pw] { changed = true; }
+                    st.g_uses[pw] = u;
+                    st.g_writes[pw] = wr;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+}
+
+// Which globals each function uses and writes, before the bodies are
+// walked (their checks ask what a call does to globals): the functions
+// translated, the thread_fns and the functions the globals' initializers
+// call, and what each calls, to a fixed point. Then why a global is not
+// threaded: gvar_problem, a thread_fn that reaches it (a thread program
+// has globals of its own, goose_spec.md §11.2), or an initializer that
+// may write it before `main` starts.
+fn plan_globals(db: const CompilerDb&, st: AnalysisState&) {
+    collect_gvars(db, st);
+    st.g_uses.clear();
+    st.g_writes.clear();
+    st.g_words = (st.gvars.len + 63) / 64;
+    guard st.g_words > 0 else { return; }
+    for i in st.plans.len * st.g_words {
+        st.g_uses.push(0);
+        st.g_writes.push(0);
+    }
+    var starts: i32[>..] = [];
+    var counts: i32[>..] = [];
+    var list:   i32[>..] = [];
+    var work:   i32[>..] = [];
+    for i in st.plans.len {
+        starts.push(0);
+        counts.push(0);
+        if st.plans[i].selected || is_thread_fn_plan(db, st, i as i32) { work.push(i as i32); }
+    }
+    var inits: i32[>..] = [];
+    collect_init_calls(db, st, inits);
+    for c in inits { work.push(c); }
+    var gc = GlobalCalls { starts: starts, counts: counts, list: list };
+    scan_plan_bodies(db, st, work, gc);
+    close_plan_globals(st, gc);
+    var why: u8[..256] = [];
+    for g in st.gvars.len {
+        if st.gvars[g].why.len == 0 && gvar_problem(db, st, g as i32, why) { st.gvars[g].why = why; }
+    }
+    for c in inits { mark_globals_of(db, st, c, true, "written while the globals are initialized, by "); }
+    for i in st.plans.len {
+        if is_thread_fn_plan(db, st, i as i32) { mark_globals_of(db, st, i as i32, false, "used by thread_fn "); }
+    }
+}
+
+// Marks the globals plan `pidx` uses (`writes`: writes) as not threaded,
+// why being `prefix` and the function's name.
+fn mark_globals_of(db: const CompilerDb&, st: AnalysisState&, pidx: i32, writes: bool, prefix: const u8[:]) {
+    for g in st.gvars.len {
+        let hit = if writes { plan_writes_global(st, pidx, g as i32) } else { plan_uses_global(st, pidx, g as i32) };
+        guard hit && st.gvars[g].why.len == 0 else { continue; }
+        var why: u8[..256] = [];
+        reason_push(why, prefix);
+        let _ = push_one_line(why, trim_ascii_ws(text_of(db, db.nodes[st.plans[pidx].fn_node].span)));
+        st.gvars[g].why = why;
+    }
+}
+
+// Whether a type holds no array, slice or reference anywhere: a scalar, an
+// enum or a struct of such fields, whose value nothing views but a
+// reference to it.
+recursive fn flat_global_ty(db: const CompilerDb&, td: TypeDesc, depth: i32) -> bool {
+    guard depth < 16 && !td.is_ref else { return false; }
+    if is_scalar_ty_kind(td.kind) { return true; }
+    guard (td.kind == TyKind.Struct || td.kind == TyKind.Enum) && td.sym_id >= 0 && td.sym_id < db.symbols.len else { return false; }
+    let decl = db.symbols[td.sym_id].decl_node;
+    if td.kind == TyKind.Struct { return struct_is_supported(db, td.sym_id, 0) && fields_flat(db, decl, inc_i32(depth)); }
+    guard enum_is_supported(db, td.sym_id, 0) else { return false; }
+    var v = db.nodes[decl].first;
+    for step in db.nodes.len {
+        guard v >= 0 && v < db.nodes.len else { break; }
+        if !fields_flat(db, v, inc_i32(depth)) { return false; }
+        v = db.nodes[v].next;
+    }
+    return true;
+}
+
+// Whether every field a node declares (a struct's, a variant's payload)
+// is of a flat type (flat_global_ty).
+recursive fn fields_flat(db: const CompilerDb&, node_id: i32, depth: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len && depth < 16 else { return false; }
+    var f = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard f >= 0 && f < db.nodes.len else { break; }
+        if db.nodes[f].kind == AstKind.FieldDecl && (db.nodes[f].extra_flags & PARAM_FLAG_PAD_FIELD) == 0 {
+            let fsp = db.nodes[f].aux_span;
+            if !flat_global_ty(db, parse_type_desc(db, text_of(db, fsp), fsp.file_id), depth) { return false; }
+        }
+        f = db.nodes[f].next;
+    }
+    return true;
+}
+
+// Whether another declaration a module may hold has the global's name
+// without its namespace: two globals, or a global and a function, a type
+// or a constant. A function taking the global binds that name, which
+// would hide the other in it.
+fn global_name_shared(db: const CompilerDb&, sym: i32) -> bool {
+    let leaf = global_leaf(db, sym);
+    for i in db.symbols.len {
+        guard i as i32 != sym else { continue; }
+        let k = db.symbols[i].kind;
+        guard k == SymKind.ConstSym || k == SymKind.FnSym || k == SymKind.StructSym || k == SymKind.EnumSym || k == SymKind.TypeAliasSym else { continue; }
+        if strip_ns_prefix(trim_ascii_ws(text_of(db, db.symbols[i].name_span))) == leaf { return true; }
+    }
+    return false;
+}
+
+// Why hiss does not thread a global, in `why`: its type is not flat
+// (flat_global_ty); its initializer is not a value hiss writes in a `def`
+// (const_init_problem: a call, another global), or, without one, the
+// default value is not Lean's; another declaration has its name
+// (global_name_shared). False if it threads it.
+fn gvar_problem(db: const CompilerDb&, st: const AnalysisState&, g: i32, why: u8[..256]&) -> bool {
+    why.clear();
+    let sym = st.gvars[g].sym;
+    let decl = db.symbols[sym].decl_node;
+    if db.nodes[decl].op_tok == TOK_REBIND { reason_push(why, "reference binding .="); return true; }
+    let td = var_global_ty(db, sym);
+    let tsp = db.symbols[sym].type_span;
+    let raw = trim_ascii_ws(text_of(db, tsp));
+    if td.array_kind == ArrayKind.Slice || !flat_global_ty(db, td, 0) {
+        reason_push(why, "of a type that holds an array, a slice or a reference, or that hiss does not translate");
+        if raw.len > 0 { reason_push(why, ": "); let _ = push_one_line(why, raw); }
+        return true;
+    }
+    let rhs = db.nodes[decl].first;
+    if rhs >= 0 {
+        var stack: i32[..32] = [];
+        if const_init_problem(db, rhs, st.debug_mode, stack, why, 0) >= 0 { return true; }
+    } else if !default_value_is_exact(db, td, 0) {
+        reason_push(why, "without an initializer, whose default value Lean does not give");
+        return true;
+    }
+    if global_name_shared(db, sym) {
+        why.clear();
+        reason_push(why, "whose name another declaration has");
+        return true;
+    }
+    why.clear();
+    return false;
+}
+
+// A skip for a global hiss does not thread: `prefix`, its name, and why;
+// or, in a monomorphized copy of a generic function, whose names the HIR
+// pass did not resolve, that it is one.
+fn mark_skip_global(st: const AnalysisState&, plan: FnPlan&, prefix: const u8[:], name: const u8[:], g: i32, sp: Span) {
+    var buf: u8[..256] = [];
+    reason_push(buf, prefix);
+    let _ = push_one_line(buf, name);
+    if g >= 0 && g < st.gvars.len && st.gvars[g].why.len > 0 {
+        reason_push(buf, ": ");
+        reason_push(buf, st.gvars[g].why[..]);
+    } else if plan.is_mono {
+        reason_push(buf, ": in a monomorphized copy of a generic function");
+    }
+    mark_skip(plan, buf[..], sp);
+}
+
+// A global's name in a function: one hiss threads, named as the function's
+// parameter for it is, without its namespace. A local of the name hides
+// the global (the HIR pass resolved the identifier to it).
+fn check_global_ident(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, node_id: i32, sym: i32, txt: const u8[:]) -> bool {
+    let sp = db.nodes[node_id].span;
+    let rs = db.nodes[node_id].ref_sym;
+    if !plan.is_mono && rs >= 0 && rs < db.symbols.len && !sym_is_global_kind(db.symbols[rs].kind) { return true; }
+    let g = gvar_index(st, if !plan.is_mono && rs >= 0 { rs } else { sym });
+    guard gvar_threaded(st, g) && !plan.is_mono else {
+        mark_skip_global(st, plan, "global mutable variable ", txt, g, sp);
+        return false;
+    }
+    guard slice_find(txt, "::") < 0 else {
+        mark_skip_callee(plan, "global mutable variable named with its namespace: ", txt, sp);
+        return false;
+    }
+    return true;
+}
+
+// An assignment to a global: to one hiss threads, named without its
+// namespace, as a variable of the function (check_assign_stmt goes on).
+fn check_global_assign(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
+    let sp = db.nodes[node_id].span;
+    let lhs = text_of(db, sp);
+    var at: i64 = 0;
+    for step in inc_i64(lhs.len) {
+        guard at <= lhs.len else { break; }
+        let root, _, next = next_assign_target(lhs, at);
+        let sym = if root.len > 0 && decl_in_scope(db, node_id, root) < 0 { find_symbol_in_file(db, sp.file_id, root) } else { -1 };
+        if is_var_global_sym(db, sym) {
+            let g = gvar_index(st, sym);
+            guard gvar_threaded(st, g) && !plan.is_mono else {
+                mark_skip_global(st, plan, "assignment to global mutable variable ", root, g, sp);
+                return false;
+            }
+            guard slice_find(root, "::") < 0 else {
+                mark_skip_callee(plan, "global mutable variable named with its namespace: ", root, sp);
+                return false;
+            }
+        }
+        at = next;
+    }
+    return true;
+}
+
+// A `let` of a reference type bound to a place in a global (`let r: const
+// i64& = counter`), which hiss binds as a copy: a write to the global
+// after it, a call's too, would not be seen through it. Skips the
+// function. (`let r = &counter` reads the global at each use, plan_views.)
+fn check_global_ref_let(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
+    let rhs = db.nodes[node_id].first;
+    guard rhs >= 0 && slice_find(text_of(db, db.nodes[node_id].aux_span), "&") >= 0 else { return true; }
+    let g = ident_gvar(db, st, -1, place_root(db, rhs));
+    guard g >= 0 else { return true; }
+    mark_skip_callee(plan, "reference to a global mutable variable bound to a variable: ", global_leaf(db, st.gvars[g].sym), db.nodes[node_id].span);
+    return false;
+}
+
+// Whether a function declares `name`: a parameter, or a `let`, loop binder
+// or match binder of its body.
+fn fn_declares_name(db: const CompilerDb&, fn_node: i32, name: const u8[:]) -> bool {
+    var p = db.nodes[fn_node].first;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len else { break; }
+        if db.nodes[p].kind == AstKind.ParamDecl && trim_ascii_ws(text_of(db, db.nodes[p].span)) == name { return true; }
+        p = db.nodes[p].next;
+    }
+    return subtree_declares_name(db, fn_body_of(db, fn_node), name);
+}
+
+// What a function taking globals must not do: declare a variable of a
+// global's name, which would hide the parameter hiss binds for it (Lean
+// refuses to shadow it, and hiss would pass the variable on). It gives
+// back no reference (check_return_types), and a slice it gives back views
+// no global, whose type holds no array (flat_global_ty).
+fn check_plan_globals(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32) -> bool {
+    guard plan_global_count(st, plan_idx) > 0 else { return true; }
+    let fn_node = st.plans[plan_idx].fn_node;
+    let sp = db.nodes[fn_node].span;
+    for g in st.gvars.len {
+        guard plan_uses_global(st, plan_idx, g as i32) else { continue; }
+        let leaf = global_leaf(db, st.gvars[g].sym);
+        if fn_declares_name(db, fn_node, leaf) {
+            mark_skip_callee(st.plans[plan_idx], "global mutable variable hidden by a variable of its name: ", leaf, sp);
+            return false;
+        }
+    }
+    return true;
+}
+
+// A call of a function that uses globals: an argument given by reference
+// that is rooted at a global the callee uses is the global twice, once
+// through the reference and once as hiss threads it, unless the callee
+// only reads both (goose_spec.md §7.2). Skips the caller.
+fn check_global_alias_args(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, call: i32, callee_idx: i32) -> bool {
+    var p = db.nodes[st.plans[callee_idx].fn_node].first;
+    var a = db.nodes[call].first;
+    for step in db.nodes.len {
+        guard p >= 0 && a >= 0 && p < db.nodes.len && db.nodes[p].kind == AstKind.ParamDecl else { break; }
+        let psp = db.nodes[p].aux_span;
+        let ptd = parse_type_desc(db, text_of(db, psp), psp.file_id);
+        let g = if ptd.is_ref || ptd.array_kind == ArrayKind.Slice { ident_gvar(db, st, -1, mut_arg_root(db, a)) } else { -1 };
+        let both = g >= 0 && plan_uses_global(st, callee_idx, g) && (plan_writes_global(st, callee_idx, g) || is_mut_ref_param(ptd));
+        if both {
+            mark_skip_callee(plan, "global mutable variable given by reference to a function that uses it: ", trim_ascii_ws(text_of(db, db.nodes[a].span)), db.nodes[a].span);
+            return false;
+        }
+        p = db.nodes[p].next;
+        a = db.nodes[a].next;
+    }
+    return true;
+}
+
+// The plan a call calls if globals are threaded at all, or -1. A buffer
+// method calls none (is_buf_method_call).
+fn global_callee(db: const CompilerDb&, st: const AnalysisState&, call: i32) -> i32 {
+    guard st.g_words > 0 && call >= 0 && call < db.nodes.len else { return -1; }
+    let k = db.nodes[call].kind;
+    guard (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && !is_buf_method_call(db, call) else { return -1; }
+    return find_plan_by_node(db, st, call);
+}
+
+// Whether a call's callee uses (`writes`: writes) the global the functions
+// name `name`: the call reads (writes) it, as hiss passes it (binds what
+// comes back).
+fn call_global_named(db: const CompilerDb&, st: const AnalysisState&, call: i32, name: const u8[:], writes: bool) -> bool {
+    let c = global_callee(db, st, call);
+    guard c >= 0 else { return false; }
+    for g in st.gvars.len {
+        let hit = if writes { plan_writes_global(st, c, g as i32) } else { plan_uses_global(st, c, g as i32) };
+        if hit && global_leaf(db, st.gvars[g].sym) == name { return true; }
+    }
+    return false;
+}
+
+// The globals a call's callee writes, by the name the functions give them,
+// onto `out` (collect_written_names).
+fn push_call_global_writes(db: const CompilerDb&, st: const AnalysisState&, call: i32, out: u8[..64][>..]&) {
+    let c = global_callee(db, st, call);
+    guard c >= 0 else { return; }
+    for g in st.gvars.len {
+        if plan_writes_global(st, c, g as i32) { push_unique_name64(out, global_leaf(db, st.gvars[g].sym)); }
+    }
+}
+
+// Whether a plan takes the global the functions name `name`.
+fn plan_takes_global_named(db: const CompilerDb&, st: const AnalysisState&, pidx: i32, name: const u8[:]) -> bool {
+    for g in st.gvars.len {
+        if plan_uses_global(st, pidx, g as i32) && global_leaf(db, st.gvars[g].sym) == name { return true; }
+    }
+    return false;
+}
+
+// Whether a symbol is a `var` global hiss does not thread (gvar_problem):
+// a function naming it is skipped.
+fn is_unthreaded_global(db: const CompilerDb&, st: const AnalysisState&, sym_id: i32) -> bool {
+    guard sym_id >= 0 && sym_id < db.symbols.len else { return false; }
+    let sym = db.symbols[sym_id];
+    if sym.kind == SymKind.LocalSym && sym.is_var && sym.scope_depth == 0 { return true; }
+    guard is_var_global_sym(db, sym_id) else { return false; }
+    return !gvar_threaded(st, gvar_index(st, sym_id));
+}
+
 fn close_callee_closure(
     db:             const CompilerDb&,
     st:             AnalysisState&,
@@ -6540,6 +7198,7 @@ fn analyze_functions_mono(
         if st.plans[i].selected { check_fn_header(db, st.plans[i], st.allow_io); }
     }
     mark_type_overloads(db, st);
+    plan_globals(db, st);
     close_callee_closure(db, st, has_filter, mono_templates, mono_nodes);
     apply_view_skips(st);
     mark_overloads(db, st);
