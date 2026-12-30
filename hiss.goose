@@ -282,11 +282,121 @@ fn find_template_fn(db: const CompilerDb&, call_n: i32) -> i32 {
     return -1;
 }
 
-fn find_mono_entry(names: const u8[..128][>..]&, target: const u8[:]) -> i32 {
-    for i in names.len {
-        if names[i][..] == target { return i as i32; }
+// The instances of generic functions made so far, an entry each: its
+// template, the key that tells instances apart (mono_key_of), its name,
+// node and symbol.
+struct MonoTables {
+    templates: i32[>..]&,
+    nodes:     i32[>..]&,
+    keys:      u8[..640][>..]&,
+    names:     u8[..128][>..]&,
+    syms:      i32[>..]&,
+}
+
+fn find_mono_text<B>(xs: const B[>..]&, target: const u8[:]) -> i32 {
+    for i in xs.len {
+        if xs[i][..] == target { return i as i32; }
     }
     return -1;
+}
+
+// The key of a template's instance: the template and its type arguments
+// as texts, every one of them. A name mangled from those (build_mono_name)
+// does not tell `u8[4]` from `u8[..4]`, nor one namespace's template from
+// another's.
+fn mono_key_of(tmpl: i32, texts: const u8[..128][>..]&, out: u8[..640]&) -> bool {
+    out.clear();
+    var num: u8[>..] = [];
+    format_int(num, tmpl);
+    var ok = append_bounded_str_checked(out, num[..]);
+    for t in texts {
+        ok = ok && append_bounded_str_checked(out, ";") && append_bounded_str_checked(out, t[..]);
+    }
+    return ok;
+}
+
+// The name a concrete function would take as a type overload of others of
+// its name (set_overload_mono_name): `f__u32_Key`.
+fn type_overload_name(db: const CompilerDb&, fn_n: i32, out: u8[..128]&) {
+    copy_bounded_str(out, strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[fn_n].span))));
+    let _ = append_bounded_str_checked(out, "__");
+    var p = db.nodes[fn_n].first;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len && db.nodes[p].kind == AstKind.ParamDecl else { break; }
+        append_type_mangle(out, db, parse_type_desc(db, text_of(db, db.nodes[p].aux_span), db.nodes[p].aux_span.file_id));
+        let _ = append_bounded_str_checked(out, "_");
+        p = db.nodes[p].next;
+    }
+    if out.len > 0 && out[dec_i64(out.len)] == '_' { out.pop(); }
+}
+
+// Whether an instance's name is taken: by another instance, or by a
+// concrete overload of the template's name as a type overload (`g__Key`
+// for both `g(k: Key)` and g<K>'s instance at a global struct Key).
+fn mono_name_taken(db: const CompilerDb&, mt: const MonoTables&, tmpl: i32, name: const u8[:]) -> bool {
+    guard find_mono_text(mt.names, name) < 0 else { return true; }
+    let bare = strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[tmpl].span)));
+    for i in db.symbols.len {
+        guard db.symbols[i].kind == SymKind.FnSym && trim_ascii_ws(text_of(db, db.symbols[i].name_span)) == bare else { continue; }
+        let d = db.symbols[i].decl_node;
+        guard d >= 0 && d < db.nodes.len && db.nodes[d].kind == AstKind.FnDecl && db.nodes[d].gen_count == 0 else { continue; }
+        var on: u8[..128] = [];
+        type_overload_name(db, d, on);
+        if on[..] == name { return true; }
+    }
+    return false;
+}
+
+// A new instance's name: the template's and its mangled type arguments,
+// with a number after them where that name is taken (mono_name_taken).
+fn unique_mono_name(db: const CompilerDb&, mt: const MonoTables&, tmpl: i32, texts: const u8[..128][>..]&, out: u8[..128]&) {
+    build_mono_name(trim_ascii_ws(text_of(db, db.nodes[tmpl].span)), texts, out);
+    guard mono_name_taken(db, mt, tmpl, out[..]) else { return; }
+    var base: u8[..120] = [];
+    copy_bounded_str(base, out[..]);
+    for n in 1000 {
+        var num: u8[>..] = [];
+        format_int(num, add_i64(n, 2));
+        copy_bounded_str(out, base[..]);
+        let _ = append_bounded_str_checked(out, "_") && append_bounded_str_checked(out, num[..]);
+        if !mono_name_taken(db, mt, tmpl, out[..]) { return; }
+    }
+}
+
+// Points a call at the instance of tmpl at type arguments `texts`, made now
+// where there is none. False where the template has `limit` instances
+// already: then, if `diag`, a diagnostic says so.
+fn use_instance(db: CompilerDb&, call_n: i32, tmpl: i32, texts: const u8[..128][>..]&, mt: MonoTables&, limit: i32, diag: bool) -> bool {
+    var key: u8[..640] = [];
+    guard mono_key_of(tmpl, texts, key) else { return false; }
+    let existing = find_mono_text(mt.keys, key[..]);
+    var mname: u8[..128] = [];
+    var sym:   i32       = -1;
+    if existing >= 0 {
+        copy_bounded_str(mname, mt.names[existing][..]);
+        sym = mt.syms[existing];
+    } else {
+        if count_tmpl_insts(mt.templates, tmpl) >= limit {
+            if diag { record_diag(db, db.nodes[call_n].span, "generic instantiation limit exceeded (16)"); }
+            return false;
+        }
+        var pnames: u8[..64][>..] = [];
+        collect_gen_param_names(db, tmpl, pnames);
+        unique_mono_name(db, mt, tmpl, texts, mname);
+        let cid, csym = register_mono_clone(db, tmpl, mname[..], pnames, texts);
+        guard cid >= 0 else { return false; }
+        mt.keys.push(key);
+        mt.names.push(mname);
+        mt.nodes.push(cid);
+        mt.syms.push(csym);
+        mt.templates.push(tmpl);
+        sym = csym;
+    }
+    db.nodes[call_n].span = put_text_at(db, mname[..], db.nodes[call_n].span.file_id, db.nodes[call_n].span.line, db.nodes[call_n].span.col);
+    db.nodes[call_n].ref_sym = sym;
+    db.nodes[call_n].gen_start = 0;
+    db.nodes[call_n].gen_count = 0;
+    return true;
 }
 
 fn register_mono_clone(
@@ -363,14 +473,7 @@ fn count_tmpl_insts(tmpls: const i32[>..]&, tmpl_fn: i32) -> i32 {
     return c;
 }
 
-fn specialize_call_site(
-    db:             CompilerDb&,
-    call_n:         i32,
-    mono_names:     u8[..128][>..]&,
-    mono_nodes:     i32[>..]&,
-    mono_syms:      i32[>..]&,
-    mono_templates: i32[>..]&,
-) {
+fn specialize_call_site(db: CompilerDb&, call_n: i32, mt: MonoTables&) {
     let cname = trim_ascii_ws(text_of(db, db.nodes[call_n].span));
     if cname == "default" || is_scalar_builtin_name(cname) { return; }
     let tmpl_fn = find_template_fn(db, call_n);
@@ -380,30 +483,7 @@ fn specialize_call_site(
     collect_gen_param_names(db, tmpl_fn, pnames);
     collect_gen_arg_texts(db, call_n, atexts);
     guard pnames.len > 0 && pnames.len == atexts.len else { return; }
-    var mname: u8[..128] = [];
-    build_mono_name(trim_ascii_ws(text_of(db, db.nodes[tmpl_fn].span)), atexts, mname);
-    let existing = find_mono_entry(mono_names, mname[..]);
-    var clone_sym: i32 = -1;
-    if existing >= 0 {
-        clone_sym = mono_syms[existing];
-    } else {
-        if count_tmpl_insts(mono_templates, tmpl_fn) >= 16 {
-            record_diag(db, db.nodes[call_n].span, "generic instantiation limit exceeded (16)");
-            return;
-        }
-        let cid, csym = register_mono_clone(db, tmpl_fn, mname[..], pnames, atexts);
-        guard cid >= 0 else { return; }
-        mono_names.push(mname);
-        mono_nodes.push(cid);
-        mono_syms.push(csym);
-        mono_templates.push(tmpl_fn);
-        clone_sym = csym;
-    }
-    let msp = put_text_at(db, mname[..], db.nodes[call_n].span.file_id, db.nodes[call_n].span.line, db.nodes[call_n].span.col);
-    db.nodes[call_n].span = msp;
-    db.nodes[call_n].ref_sym = clone_sym;
-    db.nodes[call_n].gen_start = 0;
-    db.nodes[call_n].gen_count = 0;
+    let _ = use_instance(db, call_n, tmpl_fn, atexts, mt, 16, true);
 }
 
 fn try_specialize_single_byte_buf_fn(db: CompilerDb&, fn_n: i32) -> bool {
@@ -467,9 +547,11 @@ fn try_specialize_single_byte_buf_fn(db: CompilerDb&, fn_n: i32) -> bool {
 }
 
 fn monomorphize_generics(db: CompilerDb&, mono_templates: i32[>..]&, mono_nodes: i32[>..]&) {
-    var mono_names: u8[..128][>..] = [];
-    var mono_syms:  i32[>..]       = [];
-    var fns:        i32[>..]       = [];
+    var keys:  u8[..640][>..] = [];
+    var names: u8[..128][>..] = [];
+    var syms:  i32[>..]       = [];
+    var mt = MonoTables { templates: mono_templates, nodes: mono_nodes, keys: keys, names: names, syms: syms };
+    var fns: i32[>..] = [];
     for round in 16 {
         let before = mono_nodes.len;
         fns.clear();
@@ -491,7 +573,7 @@ fn monomorphize_generics(db: CompilerDb&, mono_templates: i32[>..]&, mono_nodes:
                 guard cur >= 0 && cur < db.nodes.len else { break; }
                 let k = db.nodes[cur].kind;
                 if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && db.nodes[cur].gen_count > 0 {
-                    specialize_call_site(db, cur, mono_names, mono_nodes, mono_syms, mono_templates);
+                    specialize_call_site(db, cur, mt);
                 }
                 cur = advance_preorder(db, fn_n, cur);
             }
