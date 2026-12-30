@@ -368,6 +368,10 @@ or reports it:
 
 - Every emitted declaration (`def`, `structure`, `inductive`, `abbrev`) is
   complete and well-typed.
+- A function with a `requires` clause is skipped: the clause is an assert
+  that runs first in the body (§7.17), which hiss does not write. With
+  results it is read as part of their type ("return type"), without them
+  as "requires or ensures clause".
 - A function with a block of more than 256 statements is skipped ("block
   longer than Lean's do elaborator takes"): Lean's `do` elaborator recurses
   about twice per statement of a block, within a default maxRecDepth of 512,
