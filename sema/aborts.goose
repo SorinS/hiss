@@ -5734,6 +5734,26 @@ recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, p
     }
 }
 
+// The most statements one block may have. Lean's `do` elaborator recurses
+// about twice for each statement of a block, within its default
+// maxRecDepth of 512: a longer block is rejected, and so is the module
+// holding it (goose-crypto's unrolled SHA-256 compression, 272 statements).
+const LEAN_BLOCK_STATEMENTS: i32 = 256;
+
+// A block longer than LEAN_BLOCK_STATEMENTS skips its function, naming how
+// long; false then. walk_body_node checks a block after its statements.
+fn check_block_length(db: const CompilerDb&, plan: FnPlan&, node_id: i32) -> bool {
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.Block || k == AstKind.BlockExpr else { return true; }
+    let n = child_count(db, node_id);
+    guard n > LEAN_BLOCK_STATEMENTS else { return true; }
+    var count: u8[>..] = [];
+    format_int(count, n);
+    count.append(" statements");
+    mark_skip_callee(plan, "block longer than Lean's do elaborator takes (256 statements): ", count[..], db.nodes[node_id].span);
+    return false;
+}
+
 recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     guard node_id >= 0 && node_id < db.nodes.len else { return; }
     guard !st.plans[plan_idx].skipped else { return; }
@@ -5761,6 +5781,8 @@ recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx:
         walk_body_node(db, st, plan_idx, child);
         child = next_c;
     }
+    // After its statements, so that a reason they give comes first.
+    if !st.plans[plan_idx].skipped { let _ = check_block_length(db, st.plans[plan_idx], node_id); }
 }
 
 fn collect_header_types(db: const CompilerDb&, st: AnalysisState&, fn_node: i32) {
