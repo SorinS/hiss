@@ -984,6 +984,14 @@ fn write_struct_lit_vals(
     out.append(")");
 }
 
+// `.cap` of a `T[..k]` that is a variable or a field of one (static_cap_of):
+// k, an i64 (goose_spec.md §3.3). The receiver has no effect to keep.
+fn write_static_cap(db: const CompilerDb&, base: i32, out: u8[>..]&) {
+    out.append("(");
+    format_int(out, static_cap_of(db, base));
+    out.append(" : Int64)");
+}
+
 fn write_field_inline(
     db:      const CompilerDb&,
     st:      const AnalysisState&,
@@ -1006,6 +1014,10 @@ fn write_field_inline(
         out.append("Hiss.len ");
         write_inline_expr(db, st, base, out, true);
         if paren { out.append(")"); }
+        return;
+    }
+    if fname == "cap" && static_cap_of(db, base) >= 0 {
+        write_static_cap(db, base, out);
         return;
     }
     write_inline_expr(db, st, base, out, true);
@@ -3297,6 +3309,12 @@ recursive fn lower_field_expr(
         bapp(ec, raw, "(Hiss.len (");
         bapp(ec, raw, bv[..]);
         bapp(ec, raw, "))");
+        return;
+    }
+    if fname == "cap" && static_cap_of(db, base) >= 0 {
+        var cap: u8[>..] = [];
+        write_static_cap(db, base, cap);
+        bapp(ec, raw, cap[..]);
         return;
     }
     var name: u8[>..] = [];
