@@ -75,9 +75,9 @@ Run `lake update && lake build`. Download prebuilt `linux-x64`, `macos-arm64`, o
 
 - Types: `bool`, `i8..i64`, `u8..u64`, `void`, multi-returns, value-field `struct`, plain `enum`, scalar `const`, `const u8[:]`, `u8[>..]&`, mutable scalar `T&`.
 - Statements: `let`, `var`, assignments, `++`/`--`, `if`/`else`, `guard ... else`, `for`, `while`, `loop`, `break`, `continue`, `match`, `return`, `assert(c)`.
-- Expressions: integer/hex/char/bool literals, unary/binary ops, implicit widening (§6.3), `as`/`as!`, `if`/`match` expressions, byte indexing, `push`/`append`, calls, UFCS.
+- Expressions: integer/hex/char/bool literals, unary/binary ops, implicit widening (§6.3), `as`/`as!`, `if`/`match` expressions, byte indexing, `push`/`append`, `.cap` of a `T[..k]` variable or field (k), calls, UFCS.
 - Generic functions: an instance per call, its type arguments written or inferred from the arguments as goose infers them (§7.7), untyped parameters typed by their arguments.
-- Skipped with stderr diagnostic: generic calls hiss is not sure it instantiates as goose does, overloads, recursion, `defer`, `return from`, floats, externs, `const for`, non-byte indexing, reference rebinding `.=`, field/index assignment.
+- Skipped with stderr diagnostic: generic calls hiss is not sure it instantiates as goose does, overloads, recursion, `defer`, `return from`, floats, externs, `const for`, non-byte indexing, reference rebinding `.=`, field/index assignment, `.cap` of a `T[..]` or of an element or a call's result.
 - Every other declaration left out (a struct or enum of a type hiss does not translate, a constant it cannot declare, a global variable) is listed in the module's header, on stderr and by `hiss check`, which end with a summary line; `--strict` fails on any.
 
 </details>

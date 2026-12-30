@@ -39,8 +39,18 @@ helpers for `--mode debug`:
   1-arg `.resize(n)` emits `Hiss.resizeShrink` (shrink-only); 2-arg
   `.resize(n, v)` emits `Hiss.resizeFill`; `pop_n` emits `Hiss.popN`; `move_from`
   checks equal lengths and preserves `src` (`Hiss.moveFrom`). Negative slice
-  bounds (`val[^k..]`) emit `(Hiss.len base) - k`. `buf.cap` on growable buffers
-  is skipped because `Array UInt8` has no static capacity.
+  bounds (`val[^k..]`) emit `(Hiss.len base) - k`. Goose has `.cap` only on
+  limited arrays (§3.3), and hiss writes it only where the type gives it: `.cap`
+  of a `T[..k]` is `(k : Int64)`, its receiver a variable or a field of one,
+  whose evaluation has no effect to keep (goose folds such a `.cap` to k as
+  well). Skipped: `.cap` of a `T[..]`, whose capacity is chosen where it is
+  built; of a `k` hiss does not evaluate (named constants and literals it
+  does); of an element or a call's result, whose evaluation may abort; and
+  `buf.cap` of a growable array or a slice, which goose refuses. A u64
+  compared with a `.len`, a `.cap` or a literal compares unsigned, the other
+  operand converted to u64 without changing value (§6.1); a u64 against any
+  other signed operand (goose allows a `let` bound to one of those) skips
+  its function.
 - **Limited arrays `T[..k]` (§4.2, §4.4, §5.3):** also an `Array`. Growing one,
   a variable or a field, emits `Hiss.pushBounded`, `Hiss.appendBounded` or
   `Hiss.resizeFillBounded` with its capacity `k`. A value of another kind that
@@ -188,7 +198,7 @@ is written only as its instances, under their own names, so it is no
 overload of its name's concrete functions: `fetch` beside `fetch<S>` (the
 same parameters and a function value) keeps its name and is not skipped. `sema/types.goose` keeps binary arithmetic at operand
 width before applying implicit widening (`b - '0'` wraps at `u8` before widening
-to `UInt32`), skips `buf.cap` on growable buffers, allows returning non-aliasing
+to `UInt32`), skips `buf.cap` on growable buffers and slices, allows returning non-aliasing
 `const` input slices alongside mutable buffer params, and types implicit tail
 expressions (`stdlib/binary.goose`).
 
