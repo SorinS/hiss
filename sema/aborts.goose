@@ -1827,7 +1827,7 @@ recursive fn reach_of_callee_stores(db: const CompilerDb&, ctx: const ReachCtx&,
         var a = db.nodes[node_id].first;
         for step in db.nodes.len {
             guard a >= 0 && a < db.nodes.len else { break; }
-            let r = place_root(db, a);
+            let r = mut_arg_root(db, a);
             let own = r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == name;
             if !own { collect_arg_reach(db, ctx, a, depth, seen, how, out); }
             a = db.nodes[a].next;
@@ -1849,7 +1849,7 @@ fn call_stores_into(db: const CompilerDb&, st: const AnalysisState&, pidx: i32, 
     var a = db.nodes[call].first;
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
-        let r = place_root(db, a);
+        let r = mut_arg_root(db, a);
         if r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == name && param_may_take_slice(db, p) {
             var seen: i32[..8] = [];
             if callee_stores_slice(db, st, pidx, trim_ascii_ws(text_of(db, db.nodes[p].span)), seen) { return true; }
@@ -1887,7 +1887,7 @@ recursive fn callee_stores_slice(db: const CompilerDb&, st: const AnalysisState&
             var a = db.nodes[cur].first;
             for s2 in db.nodes.len {
                 guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl && !found else { break; }
-                let r = place_root(db, a);
+                let r = mut_arg_root(db, a);
                 let passes = r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == pname && param_may_take_slice(db, p);
                 if passes && callee_stores_slice(db, st, callee, trim_ascii_ws(text_of(db, db.nodes[p].span)), seen) { found = true; }
                 p = db.nodes[p].next;
@@ -2384,6 +2384,69 @@ fn fn_has_distinct_param(db: const CompilerDb&, fn_node: i32) -> bool {
     return false;
 }
 
+// A field, an element or a sub-slice of a variable given to a mutable
+// parameter (`f(s.x)`, `f(a[i])`, `f(buf[lo..hi])`): written back into the
+// place after the call (emit/lean.goose, emit_place_arg). Why hiss does
+// not write one, or "": a place rooted at no variable (a call's result),
+// one no write may reach (PLACE_FLAG_IMMUT), a struct hiss leaves out on
+// the way, a sub-slice given to a parameter that is no slice; and any place
+// given to an extern with effects, which C may write past (only a whole
+// variable reaches one, as for a reference parameter or `for &x` binder).
+fn place_arg_problem(db: const CompilerDb&, st: const AnalysisState&, callee_idx: i32, arg: i32, ptd: TypeDesc) -> const u8[:] {
+    let k = db.nodes[arg].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr || k == AstKind.SliceExpr else { return "non-identifier mutable ref argument"; }
+    let fn_n = st.plans[callee_idx].fn_node;
+    if is_extern_fn(db, fn_n) && !is_pure_extern_fn(db, fn_n) { return "element, field or slice passed to extern fn "; }
+    let place = if k == AstKind.SliceExpr { db.nodes[arg].first } else { arg };
+    guard place_root(db, place) >= 0 else { return "non-identifier mutable ref argument"; }
+    if k == AstKind.SliceExpr && (!dest_is_slice(ptd) || (db.nodes[arg].flags & SLICE_FLAG_COLON) != 0) {
+        return "non-identifier mutable ref argument";
+    }
+    guard (db.nodes[arg].extra_flags & PLACE_FLAG_IMMUT) == 0 else { return "immutable mutable ref argument"; }
+    guard place_structs_supported(db, place) else { return "non-identifier mutable ref argument"; }
+    guard !place_arg_lowers(db, st, arg) else { return "mutable ref argument with an index that needs statements"; }
+    return "";
+}
+
+// Whether an index or a bound of a place argument may need statements
+// before the call (expr_lowers), which hiss writes inline
+// (emit/lean_ctrl.goose, emit_place_arg).
+recursive fn place_arg_lowers(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr || k == AstKind.SliceExpr else { return false; }
+    let base = db.nodes[node_id].first;
+    var c = if base >= 0 && k != AstKind.FieldExpr { db.nodes[base].next } else { -1 };
+    for step in db.nodes.len {
+        guard c >= 0 && c < db.nodes.len else { break; }
+        if expr_lowers(db, st, c) { return true; }
+        c = db.nodes[c].next;
+    }
+    return place_arg_lowers(db, st, base);
+}
+
+// Whether an expression may need statements of its own where it is
+// evaluated (emit/lean.goose, needs_sc_lower, conservatively): a call that
+// writes a variable, `pop`, `&&` or `||`, an `if` or `match` expression, a
+// block, a slice.
+recursive fn expr_lowers(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    let op = db.nodes[node_id].op_tok;
+    if k == AstKind.BinaryExpr && (op == TOK_ANDAND || op == TOK_OROR) { return true; }
+    if k == AstKind.IfExpr || k == AstKind.MatchStmt || k == AstKind.BlockExpr || k == AstKind.Block || k == AstKind.SliceExpr { return true; }
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        if mut_ref_call_params(db, st, node_id) >= 0 || trim_ascii_ws(text_of(db, db.nodes[node_id].span)) == "pop" { return true; }
+    }
+    var child = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if expr_lowers(db, st, child) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
 fn check_call_mut_ref_aliasing(
     db:         const CompilerDb&,
     st:         const AnalysisState&,
@@ -2399,10 +2462,12 @@ fn check_call_mut_ref_aliasing(
         let ptd = parse_type_desc(db, text_of(db, db.nodes[pnode].aux_span), db.nodes[pnode].aux_span.file_id);
         if is_mut_ref_param(ptd) {
             if db.nodes[anode].kind != AstKind.Ident {
-                mark_skip(plan, "non-identifier mutable ref argument", db.nodes[anode].span);
-                return false;
-            }
-            if (db.nodes[anode].flags & IDENT_FLAG_IMMUT) != 0 {
+                let why = place_arg_problem(db, st, callee_idx, anode, ptd);
+                if why.len > 0 {
+                    mark_skip_callee(plan, why, if slice_ends_with(why, " ") { trim_ascii_ws(text_of(db, db.nodes[node_id].span)) } else { "" }, db.nodes[anode].span);
+                    return false;
+                }
+            } else if (db.nodes[anode].flags & IDENT_FLAG_IMMUT) != 0 {
                 mark_skip(plan, "immutable mutable ref argument", db.nodes[anode].span);
                 return false;
             }
@@ -2939,19 +3004,29 @@ fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, n
         mark_skip(plan, "field or index assignment", sp);
         return false;
     }
+    let place = assign_path_place(db, node_id);
     if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 {
-        if op != TOK_ASSIGN || db.nodes[node_id].ty_kind == TyKind.Unknown {
+        let rhs = assign_rhs(db, node_id);
+        let base = if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first };
+        // A place hiss writes as one (write_place_assign_stmt) starts at a
+        // variable.
+        let as_place = op != TOK_ASSIGN || place_has_index(db, base);
+        if db.nodes[node_id].ty_kind == TyKind.Unknown || (as_place && place_root(db, base) < 0) {
             mark_skip(plan, "field or index assignment", sp);
             return false;
         }
         plan.may_abort = true;
-        return true;
-    }
-    if slice_find(lhs, "[") >= 0 && (db.nodes[node_id].flags & ASSIGN_FLAG_MULTI) == 0 {
+        if op == TOK_ASSIGN { return true; }
+    } else if place >= 0 {
+        if !place_structs_supported(db, place) {
+            mark_skip(plan, "field or index assignment", sp);
+            return false;
+        }
+        if place_has_index(db, place) { plan.may_abort = true; }
+    } else if slice_find(lhs, "[") >= 0 && (db.nodes[node_id].flags & ASSIGN_FLAG_MULTI) == 0 {
         mark_skip(plan, "field or index assignment", sp);
         return false;
-    }
-    if slice_find(lhs, ".") >= 0 && (db.nodes[node_id].flags & ASSIGN_FLAG_MULTI) == 0 {
+    } else if slice_find(lhs, ".") >= 0 && (db.nodes[node_id].flags & ASSIGN_FLAG_MULTI) == 0 {
         if (db.nodes[node_id].flags & ASSIGN_FLAG_FIELD) == 0 || slice_find(lhs, ",") >= 0 {
             mark_skip(plan, "field or index assignment", sp);
             return false;
@@ -3472,6 +3547,43 @@ recursive fn place_root(db: const CompilerDb&, node_id: i32) -> i32 {
     return -1;
 }
 
+// The variable an argument given to a mutable parameter writes: the root
+// of its place (place_root), or of the array a sub-slice is taken of
+// (`buf` of `buf[lo..hi]`); -1 for another expression.
+fn mut_arg_root(db: const CompilerDb&, arg: i32) -> i32 {
+    guard arg >= 0 && arg < db.nodes.len else { return -1; }
+    return place_root(db, if db.nodes[arg].kind == AstKind.SliceExpr { db.nodes[arg].first } else { arg });
+}
+
+// Whether a place (`s.a[i].b`) takes an element on the way.
+recursive fn place_has_index(db: const CompilerDb&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.IndexExpr { return true; }
+    return k == AstKind.FieldExpr && place_has_index(db, db.nodes[node_id].first);
+}
+
+// Whether an element assignment's array is reached through an element
+// (`xs[i].ys[j] = v`): a place whose indexes are evaluated once, in order
+// (emit/lean.goose, write_place_assign_stmt).
+fn index_assign_base_has_index(db: const CompilerDb&, node_id: i32) -> bool {
+    guard (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 else { return false; }
+    let rhs = assign_rhs(db, node_id);
+    return place_has_index(db, if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first });
+}
+
+// Whether each struct a place takes a field of is one hiss declares.
+recursive fn place_structs_supported(db: const CompilerDb&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    let base = db.nodes[node_id].first;
+    if k == AstKind.Ident { return true; }
+    if k == AstKind.IndexExpr { return place_structs_supported(db, base); }
+    guard k == AstKind.FieldExpr && base >= 0 else { return false; }
+    let sym = db.nodes[base].ty_sym;
+    return sym >= 0 && struct_is_supported(db, sym, 0) && place_structs_supported(db, base);
+}
+
 // The identifier at the root of a variable or field path, `x` of `x` and
 // `x.f.g`; -1 for anything else (an element, a slice, a call's result).
 recursive fn field_path_root(db: const CompilerDb&, node_id: i32) -> i32 {
@@ -3529,7 +3641,7 @@ fn call_writes_through_mut_ref(db: const CompilerDb&, st: const AnalysisState&, 
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
         if is_mut_ref_param_node(db, p) {
-            let r = place_root(db, a);
+            let r = mut_arg_root(db, a);
             if r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == name { return true; }
         }
         p = db.nodes[p].next;
@@ -3543,7 +3655,8 @@ fn push_mut_ref_arg_roots(db: const CompilerDb&, st: const AnalysisState&, node_
     var a = db.nodes[node_id].first;
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
-        if is_mut_ref_param_node(db, p) { push_place_root(db, a, out); }
+        let r = mut_arg_root(db, a);
+        if is_mut_ref_param_node(db, p) && r >= 0 { push_unique_name64(out, trim_ascii_ws(text_of(db, db.nodes[r].span))); }
         p = db.nodes[p].next;
         a = db.nodes[a].next;
     }
@@ -3974,10 +4087,30 @@ fn check_operand_views(db: const CompilerDb&, st: const AnalysisState&, plan: Fn
         return check_view_before_write(db, st, plan, c0, db.nodes[c0].next, true, true);
     }
     if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 {
-        // The right-hand side is the first child; the array and the index follow.
-        return check_view_before_write(db, st, plan, db.nodes[c0].next, c0, false, true);
+        // The right-hand side is the first child; the array and the index
+        // follow. `a[i]++` has none.
+        let rhs = assign_rhs(db, node_id);
+        guard rhs >= 0 else { return true; }
+        let base = db.nodes[rhs].next;
+        guard db.nodes[node_id].op_tok != TOK_ASSIGN || place_has_index(db, base) else { return check_view_before_write(db, st, plan, base, rhs, false, true); }
+        return check_view_before_write(db, st, plan, base, rhs, false, true) && check_place_views(db, st, plan, base, rhs);
+    }
+    if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_PATH) != 0 {
+        let rhs = assign_rhs(db, node_id);
+        return rhs < 0 || check_place_views(db, st, plan, assign_path_place(db, node_id), rhs);
     }
     return true;
+}
+
+// check_view_before_write for each array a place takes an element of
+// (`xs[i].ys[j]`), which Goose resolves before the right-hand side `rhs`.
+recursive fn check_place_views(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, node_id: i32, rhs: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return true; }
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr else { return true; }
+    let base = db.nodes[node_id].first;
+    if k == AstKind.IndexExpr && !check_view_before_write(db, st, plan, base, rhs, false, true) { return false; }
+    return check_place_views(db, st, plan, base, rhs);
 }
 
 // Limited arrays (goose_spec.md §4.2, §4.4, §5.3). A `T[..k]` built or
@@ -4345,7 +4478,8 @@ fn call_arg_writes_place(db: const CompilerDb&, st: const AnalysisState&, node_i
             let sp = db.nodes[p].aux_span;
             let is_slice = dest_is_slice(parse_type_desc(db, text_of(db, sp), sp.file_id));
             var r: u8[>..] = [];
-            if append_place_text(db, a, r) && write_reaches_place(r[..], path, mode) && !(is_resize_mode(mode) && is_slice) {
+            let at = if db.nodes[a].kind == AstKind.SliceExpr { db.nodes[a].first } else { a };
+            if append_place_text(db, at, r) && write_reaches_place(r[..], path, mode) && !(is_resize_mode(mode) && is_slice) {
                 return true;
             }
         }
@@ -5231,7 +5365,7 @@ fn node_writes_through(db: const CompilerDb&, st: const AnalysisState&, node_id:
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
         if is_mut_ref_param_node(db, p) {
-            let r = place_root(db, a);
+            let r = mut_arg_root(db, a);
             let sp = db.nodes[p].aux_span;
             let is_slice = dest_is_slice(parse_type_desc(db, text_of(db, sp), sp.file_id));
             if r >= 0 && trim_ascii_ws(text_of(db, db.nodes[r].span)) == h && !is_slice && callee_writes_through_param(db, st, node_id, p, seen) {
@@ -5366,6 +5500,26 @@ recursive fn check_view_nodes(db: const CompilerDb&, st: AnalysisState&, plan_id
     }
 }
 
+// A slice held in a field that a place takes an element of on the way
+// (`p.s` of `p.s[i].f`), or -1.
+recursive fn place_field_slice(db: const CompilerDb&, node_id: i32) -> i32 {
+    guard node_id >= 0 && node_id < db.nodes.len else { return -1; }
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.FieldExpr || k == AstKind.IndexExpr else { return -1; }
+    let base = db.nodes[node_id].first;
+    if k == AstKind.IndexExpr && is_field_slice(db, base) { return base; }
+    return place_field_slice(db, base);
+}
+
+// The slice held in a field that an argument given to a mutable parameter
+// writes through, or -1: the argument itself (`p.s`), or a slice the place
+// or the sub-slice takes on the way (`p.s[i]`, `p.s[lo..hi]`).
+fn arg_field_slice(db: const CompilerDb&, a: i32) -> i32 {
+    guard a >= 0 && a < db.nodes.len else { return -1; }
+    let at = if db.nodes[a].kind == AstKind.SliceExpr { db.nodes[a].first } else { a };
+    return if is_field_slice(db, at) { at } else { place_field_slice(db, at) };
+}
+
 // Whether an expression is a slice held in a field (`p.s`).
 fn is_field_slice(db: const CompilerDb&, node_id: i32) -> bool {
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
@@ -5389,8 +5543,12 @@ fn field_slice_written(db: const CompilerDb&, st: const AnalysisState&, node_id:
     let k = db.nodes[node_id].kind;
     let c0 = db.nodes[node_id].first;
     if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 && c0 >= 0 {
-        let base = db.nodes[c0].next;
-        return if is_field_slice(db, base) { base } else { -1 };
+        let rhs = assign_rhs(db, node_id);
+        let base = if rhs >= 0 { db.nodes[rhs].next } else { c0 };
+        return if is_field_slice(db, base) { base } else { place_field_slice(db, base) };
+    }
+    if k == AstKind.AssignStmt && (db.nodes[node_id].flags & ASSIGN_FLAG_PATH) != 0 {
+        return place_field_slice(db, assign_path_place(db, node_id));
     }
     if k == AstKind.ForStmt {
         let binder = for_ref_binder(db, node_id);
@@ -5405,7 +5563,8 @@ fn field_slice_written(db: const CompilerDb&, st: const AnalysisState&, node_id:
     var a = c0;
     for step in db.nodes.len {
         guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
-        if is_mut_ref_param_node(db, p) && is_field_slice(db, a) && callee_may_write_param(db, st, node_id, p) { return a; }
+        let f = arg_field_slice(db, a);
+        if is_mut_ref_param_node(db, p) && f >= 0 && callee_may_write_param(db, st, node_id, p) { return f; }
         p = db.nodes[p].next;
         a = db.nodes[a].next;
     }
@@ -5859,6 +6018,26 @@ recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, p
     }
 }
 
+// The most statements one block may have. Lean's `do` elaborator recurses
+// about twice for each statement of a block, within its default
+// maxRecDepth of 512: a longer block is rejected, and so is the module
+// holding it (goose-crypto's unrolled SHA-256 compression, 272 statements).
+const LEAN_BLOCK_STATEMENTS: i32 = 256;
+
+// A block longer than LEAN_BLOCK_STATEMENTS skips its function, naming how
+// long; false then. walk_body_node checks a block after its statements.
+fn check_block_length(db: const CompilerDb&, plan: FnPlan&, node_id: i32) -> bool {
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.Block || k == AstKind.BlockExpr else { return true; }
+    let n = child_count(db, node_id);
+    guard n > LEAN_BLOCK_STATEMENTS else { return true; }
+    var count: u8[>..] = [];
+    format_int(count, n);
+    count.append(" statements");
+    mark_skip_callee(plan, "block longer than Lean's do elaborator takes (256 statements): ", count[..], db.nodes[node_id].span);
+    return false;
+}
+
 recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     guard node_id >= 0 && node_id < db.nodes.len else { return; }
     guard !st.plans[plan_idx].skipped else { return; }
@@ -5886,6 +6065,8 @@ recursive fn walk_body_node(db: const CompilerDb&, st: AnalysisState&, plan_idx:
         walk_body_node(db, st, plan_idx, child);
         child = next_c;
     }
+    // After its statements, so that a reason they give comes first.
+    if !st.plans[plan_idx].skipped { let _ = check_block_length(db, st.plans[plan_idx], node_id); }
 }
 
 fn collect_header_types(db: const CompilerDb&, st: AnalysisState&, fn_node: i32) {
@@ -6301,6 +6482,7 @@ recursive fn dfs_topo(st: AnalysisState&, idx: i32) {
 
 fn assign_may_abort(db: const CompilerDb&, st: const AnalysisState&, node_id: i32) -> bool {
     if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 { return true; }
+    if place_has_index(db, assign_path_place(db, node_id)) { return true; }
     let op = db.nodes[node_id].op_tok;
     if (op == TOK_DIVEQ || op == TOK_MODEQ) && !is_float_ty(db.nodes[node_id].ty_kind) { return true; }
     if st.debug_mode && is_signed_ty(db.nodes[node_id].ty_kind) {

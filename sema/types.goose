@@ -985,6 +985,15 @@ fn infer_call_args(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, fn_node: i32) {
                 db.nodes[arg_n].flags = db.nodes[arg_n].flags | IDENT_FLAG_IMMUT;
             }
         }
+        // A field, an element or a sub-slice no write may reach, should a
+        // mutable parameter take it (sema/aborts.goose, place_arg_problem).
+        let ak = db.nodes[arg_n].kind;
+        if ak == AstKind.FieldExpr || ak == AstKind.IndexExpr || ak == AstKind.SliceExpr {
+            let place = if ak == AstKind.SliceExpr { db.nodes[arg_n].first } else { arg_n };
+            if !place_is_writable(db, ctx, place) {
+                db.nodes[arg_n].extra_flags = db.nodes[arg_n].extra_flags | PLACE_FLAG_IMMUT;
+            }
+        }
         arg_n = db.nodes[arg_n].next;
     }
 }
@@ -1895,8 +1904,59 @@ fn type_field_assign_stmt(
     if ok_field { mark_dest_coercion(db, rhs, ftd.kind, rt.kind); }
 }
 
+// Whether a place typed by infer_expr is one an assignment may write
+// through: a variable written to (a `var`, a mutable reference, a slice
+// that is not `const`, but no slice alias), then fields that are no `let`,
+// `const` or `const`-typed field, and elements of arrays.
+recursive fn place_is_writable(db: const CompilerDb&, ctx: const TypeCtx&, node_id: i32) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    let k = db.nodes[node_id].kind;
+    let base = db.nodes[node_id].first;
+    if k == AstKind.Ident {
+        let lidx = find_local(db, ctx, trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+        guard lidx >= 0 && !ctx.locals[lidx].is_slice_alias else { return false; }
+        let t = ctx.locals[lidx].ty;
+        return ctx.locals[lidx].is_var || (t.is_ref && !t.is_const) || (t.array_kind == ArrayKind.Slice && !t.is_const);
+    }
+    if k == AstKind.FieldExpr {
+        guard place_is_writable(db, ctx, base) && db.nodes[base].ty_kind == TyKind.Struct else { return false; }
+        let f, ftd, ro = find_struct_field_ex(db, db.nodes[base].ty_sym, trim_ascii_ws(text_of(db, db.nodes[node_id].aux_span)));
+        return f >= 0 && !ro && ftd.kind != TyKind.Unsupported && ftd.kind != TyKind.Unknown;
+    }
+    if k == AstKind.IndexExpr {
+        let bk = db.nodes[base].ty_kind;
+        return place_is_writable(db, ctx, base) && (bk == TyKind.ByteBuf || bk == TyKind.ByteSlice || bk == TyKind.Slice);
+    }
+    return false;
+}
+
+// A field of a field or of an element (`s.a.b = v`, `xs[i].f += v`,
+// ASSIGN_FLAG_PATH): the place typed as an expression, and written as one
+// (place_is_writable). The assignment takes the field's type, array kind
+// and length, as `x.f = v` does.
+fn type_path_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, op: u8, rhs: i32, place: i32) {
+    let lt = infer_expr(db, ctx, place, unknown_ty());
+    let ok = place_is_writable(db, ctx, place) && lt.kind != TyKind.Unsupported && lt.kind != TyKind.Unknown;
+    if ok {
+        db.nodes[node_id].ty_kind = lt.kind;
+        db.nodes[node_id].ty_sym = lt.sym_id;
+        db.nodes[node_id].array_kind = lt.array_kind;
+        db.nodes[node_id].arr_len = lt.static_len;
+    } else {
+        db.nodes[node_id].ty_kind = TyKind.Unsupported;
+    }
+    if rhs < 0 { return; }
+    if op == TOK_SHLEQ || op == TOK_SHREQ {
+        infer_expr(db, ctx, rhs, unknown_ty());
+        return;
+    }
+    let rt = infer_expr(db, ctx, rhs, if ok { lt } else { unknown_ty() });
+    if ok { mark_dest_coercion(db, rhs, lt.kind, rt.kind); }
+}
+
 fn type_index_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, op: u8, rhs: i32) {
-    let base = if rhs >= 0 { db.nodes[rhs].next } else { -1 };
+    // `a[i]++` has no right-hand side: the array is the first child.
+    let base = if rhs >= 0 { db.nodes[rhs].next } else { db.nodes[node_id].first };
     let idx = if base >= 0 { db.nodes[base].next } else { -1 };
     guard base >= 0 && idx >= 0 else {
         db.nodes[node_id].ty_kind = TyKind.Unsupported;
@@ -1911,7 +1971,7 @@ fn type_index_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, op: u8, 
         let bi = find_local(db, ctx, trim_ascii_ws(text_of(db, db.nodes[base].span)));
         if bi >= 0 && ctx.locals[bi].is_slice_alias { is_alias = true; }
     }
-    if !ok_base || is_alias || op != TOK_ASSIGN {
+    if !ok_base || is_alias {
         db.nodes[node_id].ty_kind = TyKind.Unsupported;
         return;
     }
@@ -1922,6 +1982,10 @@ fn type_index_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32, op: u8, 
     };
     db.nodes[node_id].ty_kind = elem_td.kind;
     db.nodes[node_id].ty_sym = elem_td.sym_id;
+    if rhs >= 0 && (op == TOK_SHLEQ || op == TOK_SHREQ) {
+        infer_expr(db, ctx, rhs, unknown_ty());
+        return;
+    }
     if rhs >= 0 {
         let rt = infer_expr(db, ctx, rhs, elem_td);
         mark_dest_coercion(db, rhs, elem_td.kind, rt.kind);
@@ -2003,12 +2067,16 @@ fn assign_global_target(db: const CompilerDb&, ctx: const TypeCtx&, node_id: i32
 fn type_assign_stmt(db: CompilerDb&, ctx: TypeCtx&, node_id: i32) {
     let lhs = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     let op = db.nodes[node_id].op_tok;
-    let rhs = db.nodes[node_id].first;
+    let rhs = assign_rhs(db, node_id);
     if assign_global_target(db, ctx, node_id).len > 0 {
         db.nodes[node_id].flags = db.nodes[node_id].flags | ASSIGN_FLAG_GLOBAL;
     }
     if (db.nodes[node_id].flags & ASSIGN_FLAG_INDEX) != 0 {
         type_index_assign_stmt(db, ctx, node_id, op, rhs);
+        return;
+    }
+    if (db.nodes[node_id].flags & ASSIGN_FLAG_PATH) != 0 {
+        type_path_assign_stmt(db, ctx, node_id, op, rhs, assign_path_place(db, node_id));
         return;
     }
     if (db.nodes[node_id].flags & ASSIGN_FLAG_MULTI) != 0 || slice_find(lhs, ",") >= 0 {

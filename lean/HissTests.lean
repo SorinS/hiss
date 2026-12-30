@@ -55,3 +55,7 @@ import HissTests.Gen.StdCalls
 import HissTests.StdCallsProps
 import HissTests.Gen.StdWrites
 import HissTests.StdWritesProps
+import HissTests.Gen.PlaceAssignments
+import HissTests.PlaceAssignmentsProps
+import HissTests.Gen.PlaceArguments
+import HissTests.PlaceArgumentsProps

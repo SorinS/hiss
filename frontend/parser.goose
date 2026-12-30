@@ -1394,6 +1394,13 @@ recursive fn parse_assign_or_expr_stmt(
             }
         } else if find_last_top_dot(db, cur, assign_idx) > cur {
             db.nodes[id].flags = db.nodes[id].flags | ASSIGN_FLAG_FIELD;
+            // A field of a field or of an element: the place, parsed, after
+            // the right-hand side (`x.f = v` stays text).
+            let dot = find_last_top_dot(db, cur, assign_idx);
+            if find_last_top_dot(db, cur, dot) > cur || find_top_level_tok(db, cur, dot, TOK_LBRACKET) > cur {
+                db.nodes[id].flags = db.nodes[id].flags | ASSIGN_FLAG_PATH;
+                append_child(db, id, parse_expr(db, cur, assign_idx));
+            }
         }
         append_child(db, block_id, id);
         return next_pos;

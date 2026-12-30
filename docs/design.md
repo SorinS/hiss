@@ -102,7 +102,8 @@ helpers for `--mode debug`:
   the checks of its callers make true; a write through a holder reaches no
   `const` slice it holds; and a slice a translated function returns views
   no growable buffer it writes (slice_ret_avoids_mut_bufs). A whole slice
-  `a[..]` given to a mutable slice parameter is `a`.
+  `a[..]` given to a mutable slice parameter is `a`; a field, an element or
+  a sub-slice is written back into its place after the call.
   `distinct` before a parameter's type (goose v2026.7; v2026.6 refuses it)
   promises that no other argument reaches that parameter's storage, which
   goose checks at every call: by variable (two fields or two ranges of one
@@ -235,6 +236,38 @@ Where the right-hand side may abort otherwise than out of bounds (a division,
 reports it. Where both can only fail out of bounds, either order gives
 `.outOfBounds`, and there is no check.
 
+A place assignment writes through fields and elements: a compound assignment
+to an element (`a[i] ^= t`, `s.h[i]++`), or any assignment to a field of a
+field or of an element (`s.a.b = v`, `xs[i].f += v`). Goose resolves the place
+first, left to right, each index evaluated once and checked, and reads a
+compound assignment's old value before the right-hand side runs (§2). hiss
+holds an index that reads through `←`, or that a later index or the
+right-hand side writes, in a temporary; checks an index before a later index
+or a right-hand side that may abort otherwise than out of bounds (a compound
+assignment reads each element on the way, and then the old value, which
+checks them); and writes the new value back from the place up to its
+variable, with `Hiss.set` for an element and `{ s with f := v }` for a field,
+reading the arrays and structs on the way as the right-hand side left them,
+so that what it wrote elsewhere in them stays. An element assignment whose
+array is reached through an element (`xs[i].ys[j] = v`) is written so too. A
+growable or limited array on the way that the right-hand side writes skips the
+function, as it does for an element assignment, and so does a place reached
+through a reference or slice binding, a parameter taken by value, or a slice
+held in a local's field.
+
+A place given to a mutable parameter, a field, an element or a sub-slice of a
+variable (`f(s.x)`, `f(a[i])`, `f(buf[lo..hi])`), is written back into the
+place after the call (§2, §7.2). Goose resolves the place where the argument
+is evaluated, so hiss evaluates its indexes and bounds there, once, holding
+one that reads through `←` or reads what the call writes (a later argument, a
+variable the call writes back), and checks them there where a later argument
+may abort otherwise than out of bounds; the value is read at the call, as the
+callee sees it. A sub-slice goes back with `Hiss.putRange`, which keeps the
+array's length. Two places of one variable, unless two different fields,
+skip the function as arguments that may overlap. A place given to an extern
+with effects (C may write past it), an index or bound that needs statements
+of its own, and a call's result stay skipped.
+
 A `for` over an array iterates it in place (§6.5): each element is read at
 its iteration, and a resizable or limited array's length before each
 iteration, while Lean's `for x in xs do` iterates the `Array` it starts with.
@@ -360,6 +393,10 @@ or reports it:
 
 - Every emitted declaration (`def`, `structure`, `inductive`, `abbrev`) is
   complete and well-typed.
+- A function with a block of more than 256 statements is skipped ("block
+  longer than Lean's do elaborator takes"): Lean's `do` elaborator recurses
+  about twice per statement of a block, within a default maxRecDepth of 512,
+  and a longer block fails the module holding it.
 - The module declares every struct, enum, type alias (an `abbrev`) and
   constant hiss translates, whether a translated function uses it or not, so
   that it mirrors the file and proofs can name them.

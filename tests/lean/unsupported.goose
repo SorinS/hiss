@@ -38,6 +38,8 @@
 // CHECK: bounded_unknown_cap_skip_ok
 // CHECK: match_unres_qual_skip_ok
 // CHECK: match_unknown_const_skip_ok
+// CHECK: long_block_skip_ok
+// CHECK: block_at_limit_ok
 
 import std;
 import hiss from "../..";
@@ -186,7 +188,7 @@ fn main() {
         "alias_buf_slice_skip_ok",
     );
     check_skip(
-        "struct S { x: i32 = 0, } fn bump(v: i32&) { v += 1; } fn caller(s: S&) { bump(s.x); }",
+        "fn mk() -> i32 { return 1; } fn bump(v: i32&) { v += 1; } fn caller() { bump(mk()); }",
         "-- hiss: skipped caller: unsupported non-identifier mutable ref argument",
         "non-identifier mutable ref argument",
         "non_ident_mut_ref_skip_ok",
@@ -198,13 +200,13 @@ fn main() {
         "immut_mut_ref_skip_ok",
     );
     check_skip(
-        "struct Inner { v: i32 = 0, } struct Outer { inn: Inner, } fn f(o: Outer&) { o.inn.v = 1; }",
+        "struct Inner { v: i32 = 0, } struct Outer { inn: Inner, } fn f(o: Outer) { o.inn.v = 1; }",
         "-- hiss: skipped f: unsupported field or index assignment",
         "field or index assignment",
         "nested_field_assign_skip_ok",
     );
     check_skip(
-        "fn f(out: u8[>..]&) { out[0] += 1; }",
+        "fn f(m: i64[3][2], i: i64) { var g = m; g[i][0] += 1; }",
         "-- hiss: skipped f: unsupported field or index assignment",
         "field or index assignment",
         "compound_index_assign_skip_ok",
@@ -281,4 +283,26 @@ fn main() {
         "unknown identifier RED",
         "match_unknown_const_skip_ok",
     );
+    // A block longer than Lean's `do` elaborator takes (256 statements).
+    var long_fn: u8[>..] = [];
+    long_fn.append("fn f(a: i64) -> i64 { var x = a; ");
+    for i in 257 { long_fn.append("x += 1; "); }
+    long_fn.append("return x; }");
+    check_skip(
+        long_fn[..],
+        "-- hiss: skipped f: unsupported block longer than Lean's do elaborator takes (256 statements): 259 statements",
+        "block longer than Lean's do elaborator takes (256 statements): 259 statements",
+        "long_block_skip_ok",
+    );
+    var at_limit: u8[>..] = [];
+    at_limit.append("fn f(a: i64) -> i64 { var x = a; ");
+    for i in 254 { at_limit.append("x += 1; "); }
+    at_limit.append("return x; }");
+    var out:   u8[>..] = [];
+    var diags: u8[>..] = [];
+    if !hiss::lean_of_source("ok.goose", at_limit[..], "", out, diags) {
+        print("block_at_limit skipped\n", diags[..]);
+        exit(1);
+    }
+    print("block_at_limit_ok");
 }
