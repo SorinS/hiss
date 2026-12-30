@@ -4890,7 +4890,10 @@ fn check_reference_binding(db: const CompilerDb&, st: const AnalysisState&, plan
         return false;
     }
     let target = if is_addr { db.nodes[rhs].first } else { rhs };
-    guard is_ref && later_writes_referent(db, st, node_id, target) else { return true; }
+    // A local plan_views reads out of its storage where that is written
+    // (#26's views) is no copy: only a reference written as one is skipped.
+    let planned = node_id < st.node_view.len && st.node_view[node_id] >= 0;
+    guard is_ref && !planned && later_writes_referent(db, st, node_id, target) else { return true; }
     mark_skip_callee(plan, "write to the referent of reference binding ", name, db.nodes[node_id].span);
     return false;
 }

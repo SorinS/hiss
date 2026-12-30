@@ -15,7 +15,7 @@
 // CHECK: annotated_call_write_skip_ok
 // CHECK: annotated_write_through_skip_ok
 // CHECK: annotated_call_through_skip_ok
-// CHECK: addr_write_after_skip_ok
+// CHECK: addr_write_after_view_ok
 // CHECK: var_ref_write_after_skip_ok
 // CHECK: loop_write_skip_ok
 // CHECK: branch_write_skip_ok
@@ -23,7 +23,7 @@
 // CHECK: elem_write_skip_ok
 // CHECK: choice_ref_write_skip_ok
 // CHECK: param_ref_write_skip_ok
-// CHECK: nonfixed_write_after_skip_ok
+// CHECK: nonfixed_write_after_view_ok
 // CHECK: var_ref_param_skip_ok
 // CHECK: var_ref_compound_skip_ok
 // CHECK: var_ref_incr_skip_ok
@@ -160,11 +160,13 @@ fn main() {
         "write through reference binding r",
         "annotated_call_through_skip_ok",
     );
-    check_skip(
+    // A reference #26's views read out of its referent where that is
+    // written (plan_views): `r` reads `c`, as Goose reads it, and nothing
+    // is skipped.
+    check_emit(
         "fn f() -> i64 { var c = 0; let r = &c; c = 3; return r; }",
-        "-- hiss: skipped f: unsupported write to the referent of reference binding r",
-        "write to the referent of reference binding r",
-        "addr_write_after_skip_ok",
+        "  c := 3\n  return (c)",
+        "addr_write_after_view_ok",
     );
     check_skip(
         "fn f() -> i64 { var c = 2; var r: i64& = c; c++; return r; }",
@@ -210,11 +212,10 @@ fn main() {
         "param_ref_write_skip_ok",
     );
     // A variable-size variable bound without a written type is a reference too.
-    check_skip(
+    check_emit(
         "fn f() -> i64 { var b: u8[>..] = [1, 2, 3]; let w = b; b.push(4); return w.len; }",
-        "-- hiss: skipped f: unsupported write to the referent of reference binding w",
-        "write to the referent of reference binding w",
-        "nonfixed_write_after_skip_ok",
+        "  b := b.push (4)\n  return Hiss.len (b)",
+        "nonfixed_write_after_view_ok",
     );
     // A `var` reference: `=` writes through it, `.=` alone rebinds it.
     check_skip(
