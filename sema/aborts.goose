@@ -3321,6 +3321,19 @@ recursive fn left_out_default_is_simple(db: const CompilerDb&, st: const Analysi
 // written at the call: each default must be one hiss writes inline, and
 // passes the caller's checks, which also record the constants it names (in
 // the declaring file's namespace, as the default's own spans have it).
+// A call's arguments but a trailing block, which goes to a generic
+// function's `F`, no parameter.
+fn count_value_args(db: const CompilerDb&, call_node: i32) -> i32 {
+    var count: i32 = 0;
+    var child = db.nodes[call_node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if db.nodes[child].kind != AstKind.TrailingBlock { count = inc_i32(count); }
+        child = db.nodes[child].next;
+    }
+    return count;
+}
+
 recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     guard !st.plans[plan_idx].skipped else { return; }
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
@@ -3332,6 +3345,14 @@ recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, p
     let sp = db.nodes[node_id].span;
     if argc < count_required_params(db, fn_node) {
         mark_skip_callee(st.plans[plan_idx], "too few arguments in a call to ", name, sp);
+        return;
+    }
+    // More arguments than the function takes: hiss resolved the call to a
+    // function of that name that Goose would not call (a call of the
+    // builtin `format` with four arguments to a two-parameter `format`
+    // hook of another namespace), and would write it with them.
+    if count_value_args(db, node_id) > count_fn_params(db, fn_node) {
+        mark_skip_callee(st.plans[plan_idx], "too many arguments in a call to ", name, sp);
         return;
     }
     let caller = st.plans[plan_idx].fn_node;
