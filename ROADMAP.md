@@ -38,8 +38,11 @@
 - [x] `extern fn` as `opaque` declarations without axioms: `extern pure fn`
   noncomputable, others `IO` actions under `--io`, `extern "lib" { ... }`
   members alike.
-- [ ] Recursion termination/fuel modes (`termination_by` / explicit `fuel`)
-  and `coro fn` lowering.
+- [x] Counted `while` loops as a `for` over their trips or a `let rec` with
+  `termination_by`, and recursion with a decreasing argument as a `def` with
+  `termination_by` (`Hiss.trips`, `Hiss.bits`, `Hiss.Step`).
+- [ ] Termination of the other shapes (a `decreases` measure, explicit
+  `fuel`), and `coro fn` lowering.
 
 ## Phase 2: Arrays, slices, and proof obligations
 
