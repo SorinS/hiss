@@ -36,15 +36,39 @@ helpers for `--mode debug`:
   `u8[>..]&` lower to `Array UInt8`. `Hiss.len` returns `Int64.ofNat a.size`,
   `Hiss.get` returns `.error .outOfBounds` when `i < 0` or `i >= a.size`, and
   `u8[>..]&` parameters return updated arrays via tuple rebinding at call sites.
+  A `u8[>..]` or `u8[>..<]` result, alone or among several, is an `Array UInt8`
+  too, as a `T[>..]` result is an `Array T`: a value the caller owns, built in
+  its destination (§4.1, §7.3), which nothing aliases and nothing writes back.
   1-arg `.resize(n)` emits `Hiss.resizeShrink` (shrink-only); 2-arg
   `.resize(n, v)` emits `Hiss.resizeFill`; `pop_n` emits `Hiss.popN`; `move_from`
   checks equal lengths and preserves `src` (`Hiss.moveFrom`). Negative slice
   bounds (`val[^k..]`) emit `(Hiss.len base) - k`. `buf.cap` on growable buffers
   is skipped because `Array UInt8` has no static capacity.
+- **Several results (§7.1):** a tuple (`A × B`), which `let a, b = f()` and
+  `a, b = f()` receive, `return f()` forwards, and a call standing alone drops.
+  Anywhere else one value goes (`let a = f()`, an argument, an operand, a
+  body's final expression), Goose takes the first result; hiss would write the
+  tuple, so such a call skips its function ("call with several results as a
+  value").
 - **Assertions and built-ins:** `assert(c)` lowers to `Hiss.assert c : Res Unit`,
   returning `.error .assertFailed` when `c` is false. `min`, `max`, `div_euclid`,
   `rem`, `abort`, and `panic` map to `Hiss` helpers. `print` stays skipped by
   default unless `--io` is passed.
+- **`extern fn` (§7.10):** a C function, declared `opaque`: a constant of its
+  translated type whose value no proof can see, which takes no axiom. Mutable
+  parameters are results, as for any function. `extern pure fn` promises no
+  effects, so it is a function of its arguments: `noncomputable opaque`, and a
+  module declaring one is a `noncomputable section`, which marks its callers
+  (`partial def` ones too) noncomputable, so evaluating them is refused rather
+  than run with the type's default. Any other extern may have effects, an abort
+  or a crash in C among them: under `--io` it is an `IO` action whose
+  `@[implemented_by]` throws an error naming it and its C symbol, and its
+  callers are `IO`; without `--io` it is skipped, and its callers say `use
+  --io`. Its C may write past a reference into the array or struct around the
+  referent, so it is never passed a reference parameter or a `for &x` binder
+  (an element or a field is refused as a mutable argument already). An extern
+  named as a builtin hiss models (`min`, `popcount`, ...) is not declared: its
+  calls are the builtin.
 
 ## Embedded DSL strategy
 
@@ -67,7 +91,7 @@ helpers for `--mode debug`:
 | Implicit widening & `--mode debug` | `Hiss.cast`, `Hiss.*Checked` | Done |
 | Value `struct`, plain `enum`, scalar `const` | `structure`, `inductive`, `def` | Done |
 | `for`, `match`, aborting `&&`/`||`/`if` | `Hiss.rangeCount`, `match`, monadic lowering | Done |
-| `const u8[:]`, `u8[>..]&`, scalar `T&`, `const u8[:][:]` | `Array`, `Hiss.{len,get,resizeShrink,resizeFill}`, tuple rebind | Done |
+| `const u8[:]`, `u8[>..]&`, `u8[>..]` results, scalar `T&`, `const u8[:][:]` | `Array`, `Hiss.{len,get,resizeShrink,resizeFill}`, tuple rebind | Done |
 | `simd`/`inline`, generic fns, `default<T>()`, `StringLit` | Monomorphized `def` (`f__u8_128`), `Array.replicate`, byte `#[...]` | Done |
 | Recursion, overloads, tagged `enum`, tail `match` | `partial def`, param-type mangling, `inductive` fields | Done |
 | Block-scoped `defer`, recursive lvalues, `f32`/`f64` | Watermarked LIFO defer, nested updates, `Float32`/`Float` | Done |
@@ -76,7 +100,8 @@ helpers for `--mode debug`:
 | Index types `u32 in pool` | `{i // i < pool.size}` | Planned (Phase 2) |
 | `return E from f`, general `T&` aliasing, nested fns | `ExceptT`, region model, state threading | Planned (Phase 3) |
 | Coroutines | Lowered state machine | Hard (future) |
-| `thread_fn`, queues, `extern fn` | `opaque` declarations and axioms | Axioms only |
+| `extern fn`, `extern pure fn`, `extern "lib" { ... }` | `noncomputable opaque`; `opaque ... : IO` (`--io`) | Done |
+| `thread_fn`, queues | `opaque` declarations and axioms | Axioms only |
 | `to_bytes`/`from_bytes`, `--io` Lean `IO` lowering | `opaque` / `IO` backend | Planned |
 
 ## Aliasing strategy (Phase 3)
@@ -146,17 +171,45 @@ modules surfaced two real integer-wrap edge cases:
    Reflected in the precondition of `decode_u32_le_short` in
    `lean/HissAnserProofs/WalProps.lean`.
 
-## Per-function skip policy
+## Skip policy
 
-`hiss` operates at function granularity:
+`hiss` translates every top-level declaration of the files it translates,
+or reports it:
 
-- Every emitted `def` is complete and well-typed.
+- Every emitted declaration (`def`, `structure`, `inductive`, `abbrev`) is
+  complete and well-typed.
+- The module declares every struct, enum, type alias (an `abbrev`) and
+  constant hiss translates, whether a translated function uses it or not, so
+  that it mirrors the file and proofs can name them.
 - Unsupported functions, and callers of skipped functions, are omitted from the
   generated module body and recorded as header comments:
   `-- hiss: skipped <name>: unsupported <reason> (<file>:<line>:<col>)`.
-- Matching diagnostics are written to stderr.
-- Exit code is `0` unless `--strict` is set, in which case any skipped function
-  yields exit code `1`.
+- Any other declaration hiss leaves out is recorded alike, after the
+  functions, with the keyword that declares it:
+  `-- hiss: skipped struct Opt: unsupported field Opt.a: i64? (f.goose:1:14)`.
+  These are structs and enums of a type hiss does not translate (the field
+  or variant why), type aliases of one, constants it cannot declare at their
+  type (an initializer a `def` cannot evaluate: a call, an operation that may
+  abort), and global variables. A function using one is skipped, naming it.
+- An `extern fn` has no body: it is declared opaque and listed in the header
+  as `-- hiss: opaque <name>: ...`, or `-- hiss: builtin <name>: ...` when its
+  calls are a `Hiss` builtin; `hiss check` reports it as `opaque (pure)`,
+  `opaque (io)` or `builtin`, with its C symbol. An opaque one counts as a
+  function translated, an extern with effects skipped without `--io` as one
+  left out, with its reason, and a builtin one on its own.
+- Matching diagnostics are written to stderr. `hiss check` lists a line per
+  function (`ok (pure) f`, `opaque (pure) g = "sym"`, `skip f: unsupported
+  ...`), then one per other declaration left out (`skip struct Opt:
+  unsupported ...`). Both commands end with a summary on stderr: `hiss:
+  translated 4 of 8 functions (1 opaque extern); left out 4 functions, 1
+  struct, 1 global; 1 builtin extern fn`.
+- Under `--fn`, the module holds the selected functions and what they use,
+  and only those functions are reported.
+- Exit code is `0` when everything is translated or reported; a skip is not
+  an error. With `--strict`, anything left out, a function or another
+  declaration, yields exit code `1`; an opaque or builtin extern is not left
+  out. An error in the source (a declaration hiss does not parse) yields `1`
+  without it, and an unreadable input or unwritable output `2`.
 
 ## Parser divergence from upstream `goose2rfc`
 

@@ -11,6 +11,10 @@ import HissTests.Gen.Names
 import HissTests.NamesProps
 import HissTests.Gen.QualifiedMatch
 import HissTests.QualifiedMatchProps
+import HissTests.Gen.AbortMessage
+import HissTests.AbortMessageProps
+import HissTests.Gen.IoCalls
+import HissTests.IoCallsProps
 import HissTests.Gen.StepSubset
 import HissTests.StepSubsetProps
 import HissTests.Gen.Expressions
@@ -25,3 +29,9 @@ import HissTests.Gen.StructNames
 import HissTests.StructNamesProps
 import HissTests.Gen.LeanNames
 import HissTests.LeanNamesProps
+import HissTests.Gen.ReportDrops
+import HissTests.ReportDropsProps
+import HissTests.Gen.Externs
+import HissTests.ExternsProps
+import HissTests.Gen.ArrayResults
+import HissTests.ArrayResultsProps

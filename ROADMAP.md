@@ -35,14 +35,19 @@
   types) and opt-in `--io` flag for `print`.
 - [x] Full `hex.goose` translation (10/10 functions under `--strict`, including
   5 monomorphized block specializations).
-- [ ] Recursion termination/fuel modes (`termination_by` / explicit `fuel`),
-  `extern fn` bodies, and `coro fn` lowering.
+- [x] `extern fn` as `opaque` declarations without axioms: `extern pure fn`
+  noncomputable, others `IO` actions under `--io`, `extern "lib" { ... }`
+  members alike.
+- [ ] Recursion termination/fuel modes (`termination_by` / explicit `fuel`)
+  and `coro fn` lowering.
 
 ## Phase 2: Arrays, slices, and proof obligations
 
 - [x] Read-only byte slices (`const u8[:]`), mutable byte builders (`u8[>..]&`),
   bounds-checked `Hiss.get` / `Hiss.len`, and mutable scalar ref params (`T&`)
   with tuple rebinding.
+- [x] Growable byte array results (`u8[>..]`, `u8[>..<]`), alone or among
+  several, as `Array UInt8` values, as `T[>..]` results already were.
 - [x] Real-world verification suite (`lean/HissAnserProofs/` 6-module showcase,
   `lean/HissIcuProofs/`, `lean/HissTests/Gen/Hex.lean`). Repo-specific suites
   (`goose-wing/lean/WingProofs`, `anser/lean/AnserWebProofs`) live inside their
@@ -104,5 +109,6 @@
 
 - Thread interleaving proofs for `thread_fn` and typed queues.
 - Bit-exact IEEE-754 floating-point proofs.
-- Semantics of arbitrary C `extern fn` declarations (modeled as axioms only).
+- Semantics of arbitrary C `extern fn` declarations (declared `opaque`: their
+  type, no value and no axiom).
 - Binary layout guarantees for `to_bytes` / `from_bytes`.

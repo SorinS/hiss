@@ -149,43 +149,47 @@ fn write_one_pat_bound(
 }
 
 fn fn_has_emitted_ns_collision(db: const CompilerDb&, st: const AnalysisState&, fn_sym: i32) -> bool {
-    guard fn_sym >= 0 && fn_sym < db.symbols.len else { return false; }
-    let my_name = strip_ns_prefix(text_of(db, db.symbols[fn_sym].name_span));
-    let my_ns = ns_of_qual(text_of(db, db.symbols[fn_sym].qual_span));
-    for ti in st.topo.len {
-        let os = st.plans[st.topo[ti]].fn_sym;
-        if os < 0 || os >= db.symbols.len || os == fn_sym { continue; }
-        let other_name = strip_ns_prefix(text_of(db, db.symbols[os].name_span));
-        if other_name != my_name { continue; }
-        let other_ns = ns_of_qual(text_of(db, db.symbols[os].qual_span));
-        if other_ns != my_ns { return true; }
-    }
-    return false;
+    return sym_has_emitted_ns_collision(db, st, fn_sym);
 }
 
+// Whether declaration `other` has `sym`'s name in another namespace.
+fn names_clash(db: const CompilerDb&, other: i32, sym: i32) -> bool {
+    guard other >= 0 && other < db.symbols.len && other != sym && sym_kind_group(db.symbols[other].kind) != 0 else { return false; }
+    guard strip_ns_prefix(text_of(db, db.symbols[other].name_span)) == strip_ns_prefix(text_of(db, db.symbols[sym].name_span)) else { return false; }
+    return ns_of_qual(text_of(db, db.symbols[other].qual_span)) != ns_of_qual(text_of(db, db.symbols[sym].qual_span));
+}
+
+// Whether another declaration of the module, the functions written and
+// the types and constants declared (used_types, used_consts), has
+// `sym_id`'s name in another namespace (goose_spec.md §11.1): a function, a
+// type or a constant alike, as the module's one Lean namespace holds them
+// all (`struct root` beside `fn names::root`). Each is then written with
+// its namespace (write_lean_sym_ident), in its declaration and its uses.
 fn sym_has_emitted_ns_collision(db: const CompilerDb&, st: const AnalysisState&, sym_id: i32) -> bool {
-    guard sym_id >= 0 && sym_id < db.symbols.len else { return false; }
-    let k = db.symbols[sym_id].kind;
-    if k == SymKind.FnSym { return fn_has_emitted_ns_collision(db, st, sym_id); }
-    if k == SymKind.StructSym || k == SymKind.EnumSym {
-        return sym_list_has_ns_collision(db, st.used_types[..], sym_id);
+    guard sym_id >= 0 && sym_id < db.symbols.len && sym_kind_group(db.symbols[sym_id].kind) != 0 else { return false; }
+    for t in st.used_types {
+        if names_clash(db, t, sym_id) { return true; }
     }
-    if k == SymKind.ConstSym {
-        return sym_list_has_ns_collision(db, st.used_consts[..], sym_id);
+    for c in st.used_consts {
+        if names_clash(db, c, sym_id) { return true; }
+    }
+    for ti in st.topo.len {
+        if names_clash(db, st.plans[st.topo[ti]].fn_sym, sym_id) { return true; }
     }
     return false;
 }
 
-// The type a named constant is declared at: an integer constant global
-// without a written type (goose_spec.md §3.1), an Int64, or a UInt64 where a
-// literal above i64.max decides it, as write_const_decl declares it;
-// Unknown for any other symbol.
+// The type a named constant is declared at: a global without a written
+// type whose initializer is an integer constant expression (goose_spec.md
+// §3.1), an Int64, or a UInt64 where a literal above i64.max decides it, as
+// write_const_decl declares it; Unknown for any other symbol, a global
+// whose initializer commits it to a type (`3 as u8`) too.
 fn named_const_decl_ty(db: const CompilerDb&, sym: i32) -> TyKind {
     guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym else { return TyKind.Unknown; }
     guard trim_ascii_ws(text_of(db, db.symbols[sym].type_span)).len == 0 else { return TyKind.Unknown; }
     let decl = db.symbols[sym].decl_node;
     let rhs = if decl >= 0 && decl < db.nodes.len { db.nodes[decl].first } else { -1 };
-    guard rhs >= 0 && rhs < db.nodes.len && is_int_or_lit(db.nodes[rhs].ty_kind) else { return TyKind.Unknown; }
+    guard rhs >= 0 && rhs < db.nodes.len && db.nodes[rhs].ty_kind == TyKind.IntLit else { return TyKind.Unknown; }
     return if int_const_is_u64(db, rhs) { TyKind.U64 } else { TyKind.I64 };
 }
 
@@ -406,6 +410,128 @@ fn write_empty_array_atom(db: const CompilerDb&, node_id: i32, out: u8[>..]&) {
     }
 }
 
+// str or exit (hiss lean --io) where an argument needs lowering.
+recursive fn lower_io_builtin_call(
+    db:      const CompilerDb&,
+    st:      const AnalysisState&,
+    ec:      EmitCtx&,
+    node_id: i32,
+    depth:   i32,
+    out:     u8[>..]&,
+    val:     u8[..4096]&,
+) {
+    let is_exit = strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) == "exit";
+    var parts: u8[..4096] = [];
+    var child = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        var av: u8[..4096] = [];
+        lower_expr_buf(db, st, ec, child, depth, out, av);
+        if is_exit {
+            bapp(ec, parts, exit_call_prefix());
+            bapp(ec, parts, av[..]);
+            bapp(ec, parts, exit_call_suffix(db, node_id));
+        } else {
+            if parts.len > 0 { bapp(ec, parts, " ++ "); }
+            bapp(ec, parts, rendered_prefix(db, child));
+            bapp(ec, parts, av[..]);
+            bapp(ec, parts, rendered_suffix(db, child));
+        }
+        child = db.nodes[child].next;
+    }
+    if is_exit {
+        finish_lowered(out, ec, depth, parts[..], val);
+        return;
+    }
+    val.clear();
+    if parts.len == 0 {
+        bapp(ec, val, "(#[] : Array UInt8)");
+        return;
+    }
+    bapp(ec, val, "(");
+    bapp(ec, val, parts[..]);
+    bapp(ec, val, ")");
+}
+
+// `abort(msg)` or `panic(msg)`, the builtins: Hiss.abort takes no message,
+// so the call is written without its argument.
+fn is_abort_builtin_call(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, pidx: i32) -> bool {
+    guard db.nodes[node_id].kind == AstKind.CallExpr else { return false; }
+    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
+    guard pidx < 0 || is_ext else { return false; }
+    return lean_scalar_builtin_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) == "Hiss.abort";
+}
+
+// A call of the I/O builtin `base` (hiss lean --io): not a function of the
+// program of that name.
+fn is_io_builtin_call(db: const CompilerDb&, node_id: i32, pidx: i32, base: const u8[:]) -> bool {
+    guard pidx < 0 && db.nodes[node_id].kind == AstKind.CallExpr else { return false; }
+    return strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[node_id].span))) == base;
+}
+
+fn renders_as_bytes(db: const CompilerDb&, node_id: i32) -> bool {
+    let tk = db.nodes[node_id].ty_kind;
+    return tk == TyKind.ByteSlice || tk == TyKind.ByteBuf || db.nodes[node_id].kind == AstKind.StringLit;
+}
+
+// One argument of print, format or str as the bytes Goose writes for it
+// (the sema allows integers, bools and byte strings), around the argument:
+// a byte string as it is, another value through Lean's toString, which
+// writes integers and bools as Goose does.
+// A comparison is a Prop in Lean, which toString does not take: a bool is
+// ascribed `Bool` first.
+fn rendered_prefix(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    if renders_as_bytes(db, node_id) { return "("; }
+    return if db.nodes[node_id].ty_kind == TyKind.Bool { "(toString ((" } else { "(toString (" };
+}
+
+fn rendered_suffix(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    if renders_as_bytes(db, node_id) { return ")"; }
+    return if db.nodes[node_id].ty_kind == TyKind.Bool { " : Bool))).toUTF8.data" } else { ")).toUTF8.data" };
+}
+
+// The same for print, as a String.
+fn printed_prefix(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    if renders_as_bytes(db, node_id) { return "(_ioFmtBytes ("; }
+    return if db.nodes[node_id].ty_kind == TyKind.Bool { "(toString ((" } else { "(toString (" };
+}
+
+fn printed_suffix(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    return if !renders_as_bytes(db, node_id) && db.nodes[node_id].ty_kind == TyKind.Bool { " : Bool)))" } else { "))" };
+}
+
+// `exit(code)` (hiss lean --io): IO.Process.exit with the code's low byte,
+// the status a process gets; around the code.
+fn exit_call_prefix() -> const u8[:] {
+    return "IO.Process.exit (Hiss.cast (";
+}
+
+fn exit_call_suffix(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    let a = db.nodes[node_id].first;
+    return if a >= 0 && is_int_ty(db.nodes[a].ty_kind) { ") : UInt8)" } else { " : Int64) : UInt8)" };
+}
+
+// `str(a, b, ...)`: the bytes of each argument, rendered, in order.
+recursive fn write_str_inline(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, out: u8[>..]&) {
+    var child = db.nodes[node_id].first;
+    if child < 0 {
+        out.append("(#[] : Array UInt8)");
+        return;
+    }
+    out.append("(");
+    var first = true;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if !first { out.append(" ++ "); }
+        out.append(rendered_prefix(db, child));
+        write_inline_expr(db, st, child, out, false);
+        out.append(rendered_suffix(db, child));
+        first = false;
+        child = db.nodes[child].next;
+    }
+    out.append(")");
+}
+
 fn write_expr_atom(db: const CompilerDb&, node_id: i32, out: u8[>..]&) {
     let k = db.nodes[node_id].kind;
     let sp = db.nodes[node_id].span;
@@ -485,9 +611,14 @@ recursive fn write_lean_type_sym(
         out.append(lean_ty_kind_name(pk));
         return;
     }
+    // A type alias is written as the type it names (alias_target_desc).
     let td = parse_type_desc(db, t, file_id);
     if (td.kind == TyKind.Struct || td.kind == TyKind.Enum) && td.sym_id >= 0 && td.sym_id < db.symbols.len {
         write_lean_sym_ident(db, td.sym_id, sym_has_emitted_ns_collision(db, st, td.sym_id), out);
+        return;
+    }
+    if is_scalar_ty_kind(td.kind) {
+        out.append(lean_ty_kind_name(td.kind));
         return;
     }
     write_lean_raw_ident(out, strip_ns_prefix(t));
@@ -805,6 +936,13 @@ fn cast_operand_ascribed(db: const CompilerDb&, lhs: i32, src_ty: TyKind) -> boo
     return is_float_ty(src_ty) || (is_int_ty(src_ty) && !int_expr_types_itself(db, lhs));
 }
 
+// The Lean type a cast's target is written as: the scalar the sema took it
+// for, an alias's too (alias_target_desc), else as written.
+fn cast_target_name(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    let dst = db.nodes[node_id].ty_kind;
+    return if is_scalar_ty_kind(dst) { lean_ty_kind_name(dst) } else { lean_scalar_type(text_of(db, db.nodes[node_id].aux_span)) };
+}
+
 fn write_cast_inline(
     db:      const CompilerDb&,
     st:      const AnalysisState&,
@@ -812,7 +950,7 @@ fn write_cast_inline(
     out:     u8[>..]&,
 ) {
     let lhs = db.nodes[node_id].first;
-    let target_name = lean_scalar_type(text_of(db, db.nodes[node_id].aux_span));
+    let target_name = cast_target_name(db, node_id);
     let dst = db.nodes[node_id].ty_kind;
     let lk = if lhs >= 0 { db.nodes[lhs].kind } else { AstKind.Ident };
     // A literal is written at the target type: a number nearest its value
@@ -940,7 +1078,18 @@ fn write_bin_inline(
         return;
     }
     if paren { out.append("("); }
+    // A comparison of untyped integer constants compares them as i64 (or
+    // u64, goose_spec.md §3.1); unascribed, Lean takes them for Nat, which
+    // does not wrap (`(1 << 63) < 0` is true in Goose).
+    let untyped_cmp = is_cmp_tok(op) && is_int_or_lit(db.nodes[lhs].ty_kind)
+        && !int_expr_types_itself(db, lhs) && !int_expr_types_itself(db, rhs);
+    if untyped_cmp { out.append("("); }
     write_inline_expr(db, st, lhs, out, true);
+    if untyped_cmp {
+        out.append(" : ");
+        out.append(if int_const_is_u64(db, lhs) || int_const_is_u64(db, rhs) { "UInt64" } else { "Int64" });
+        out.append(")");
+    }
     if !write_lean_bin_op_checked(out, op) {
         out.append(" «unsupported_op» ");
     }
@@ -1013,8 +1162,19 @@ fn write_call_inline(
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     let is_assert = name == "assert" && db.nodes[node_id].kind == AstKind.CallExpr;
     let pidx = find_plan_by_node(db, st, node_id);
-    let is_ext = pidx >= 0 && pidx < st.plans.len
-        && (db.nodes[st.plans[pidx].fn_node].flags & FN_FLAG_EXTERN) != 0;
+    if is_io_builtin_call(db, node_id, pidx, "str") {
+        write_str_inline(db, st, node_id, out);
+        return;
+    }
+    if is_io_builtin_call(db, node_id, pidx, "exit") {
+        out.append("(← ");
+        out.append(exit_call_prefix());
+        write_inline_expr(db, st, db.nodes[node_id].first, out, false);
+        out.append(exit_call_suffix(db, node_id));
+        out.append(")");
+        return;
+    }
+    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
     let bname = if db.nodes[node_id].kind == AstKind.CallExpr && (pidx < 0 || is_ext) {
         lean_scalar_builtin_name(name)
     } else {
@@ -1032,7 +1192,7 @@ fn write_call_inline(
     } else {
         write_lean_ident(out, name);
     }
-    var child = db.nodes[node_id].first;
+    var child = if is_abort_builtin_call(db, st, node_id, pidx) { -1 } else { db.nodes[node_id].first };
     for step in db.nodes.len {
         guard child >= 0 && child < db.nodes.len else { break; }
         out.append(" ");
@@ -1393,6 +1553,12 @@ fn write_unary_inline(
         out.append("(← Hiss.negChecked ");
         write_inline_expr(db, st, sub, out, true);
         out.append(")");
+        return;
+    }
+    // `&x` reads `x`: a Lean value is a copy, and check_reference_binding
+    // refuses writes through one. It was written `~~~x`, the complement.
+    if op == TOK_AMP {
+        write_inline_expr(db, st, sub, out, paren);
         return;
     }
     if paren { out.append("("); }
@@ -1837,7 +2003,7 @@ recursive fn lower_bin_expr(
     {
         var tmp_op: u8[>..] = [];
         if !write_lean_bin_op_checked(tmp_op, op) {
-            ec_set_err(ec, "unsupported binary operator");
+            ec_set_err(ec, "binary operator");
         }
         bapp(ec, opb, tmp_op[..]);
     }
@@ -1888,8 +2054,7 @@ fn write_call_target_buf(
     call_buf: u8[..4096]&,
 ) {
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
-    let is_ext = pidx >= 0 && pidx < st.plans.len
-        && (db.nodes[st.plans[pidx].fn_node].flags & FN_FLAG_EXTERN) != 0;
+    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
     let bname = if (pidx < 0 || is_ext) && db.nodes[node_id].kind == AstKind.CallExpr {
         lean_scalar_builtin_name(name)
     } else {
@@ -2052,9 +2217,13 @@ recursive fn lower_call_expr(
         return;
     }
     let pidx = find_plan_by_node(db, st, node_id);
+    if is_io_builtin_call(db, node_id, pidx, "str") || is_io_builtin_call(db, node_id, pidx, "exit") {
+        lower_io_builtin_call(db, st, ec, node_id, depth, out, val);
+        return;
+    }
     var call_buf: u8[..4096] = [];
     write_call_target_buf(db, st, ec, node_id, pidx, call_buf);
-    var child = db.nodes[node_id].first;
+    var child = if is_abort_builtin_call(db, st, node_id, pidx) { -1 } else { db.nodes[node_id].first };
     for step in db.nodes.len {
         guard child >= 0 && child < db.nodes.len else { break; }
         var av: u8[..4096] = [];
@@ -2084,8 +2253,7 @@ recursive fn lower_call_expr(
         emit_lower_call_mut_ref(db, st, ec, node_id, pidx, call_buf[..], depth, out, val);
         return;
     }
-    let is_ext = pidx >= 0 && pidx < st.plans.len
-        && (db.nodes[st.plans[pidx].fn_node].flags & FN_FLAG_EXTERN) != 0;
+    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
     let bname = if (pidx < 0 || is_ext) && db.nodes[node_id].kind == AstKind.CallExpr {
         lean_scalar_builtin_name(name)
     } else {
@@ -2296,6 +2464,10 @@ recursive fn lower_unary_expr(
         finish_lowered(out, ec, depth, act[..], raw);
         return;
     }
+    if op == TOK_AMP {
+        bapp(ec, raw, sv[..]);
+        return;
+    }
     bapp(ec, raw, if op == TOK_MINUS { "(-(" } else if op == TOK_BANG { "(!(" } else { "(~~~(" });
     bapp(ec, raw, sv[..]);
     if op == TOK_TILDE && (sub_k == AstKind.IntLit || sub_k == AstKind.CharLit) {
@@ -2316,7 +2488,7 @@ recursive fn lower_cast_expr(
     raw:     u8[..4096]&,
 ) {
     let lhs = db.nodes[node_id].first;
-    let tname = lean_scalar_type(text_of(db, db.nodes[node_id].aux_span));
+    let tname = cast_target_name(db, node_id);
     var lv: u8[..4096] = [];
     lower_expr_buf(db, st, ec, lhs, depth, out, lv);
     // An untyped literal expression is an i64 in Goose.

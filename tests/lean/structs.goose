@@ -158,7 +158,7 @@ fn main() {
     // is left out of the declaration; what does not leave its field out still translates.
     check_emit(
         "let BASE: i64 = 10; let D: i64 = 2; let TABLE: i64[3] = [4, 5, 6]; struct Point { x: i64 } let ORIGIN: Point = Point { x: 1 }; struct Drop { half: i64 = BASE / D, first: i64 = TABLE[0], o: Point = ORIGIN, n: i64 } fn sum(d: Drop) -> i64 { return d.half + d.first + d.o.x + d.n; }",
-        "structure Drop where\n  half : Int64\n  first : Int64\n  o : Point\n  n : Int64\n  deriving DecidableEq, Repr, Inhabited\n\ndef sum (d : Drop) : Int64",
+        "structure Drop where\n  half : Int64\n  first : Int64\n  o : Point\n  n : Int64\n  deriving DecidableEq, Repr, Inhabited\n\ndef TABLE : Array Int64 := #[4, 5, 6]\n\ndef ORIGIN : Point := ({ x := 1 } : Point)\n\ndef sum (d : Drop) : Int64",
         "field_default_dropped_ok",
     );
     check_emit(
@@ -185,7 +185,7 @@ fn main() {
     );
     check_skip(
         "let TABLE: i64[3] = [4, 5, 6]; struct Drop { first: i64 = TABLE[0], n: i64 } let DROPS: Drop[1] = [Drop { n: 1 }]; fn first_n() -> i64 { return DROPS[0].n; }",
-        "-- hiss: skipped first_n: unsupported non-scalar const",
+        "-- hiss: skipped first_n: unsupported constant DROPS: initializer: field default Drop.first",
         "field_default_const_skip_ok",
     );
     // A struct literal in a default leaves out a default the structure cannot declare.

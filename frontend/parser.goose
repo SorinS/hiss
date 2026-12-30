@@ -1758,6 +1758,14 @@ fn mod_bit_for_tok(k: u8) -> u16 {
     return 0;
 }
 
+// `pure` at `p` before an extern's `fn`: a keyword only there, a name
+// anywhere else (goose_spec.md §7.10).
+fn is_extern_pure_kw(db: const CompilerDb&, p: i32, limit_tok: i32, mflags: u16) -> bool {
+    guard (mflags & FN_MOD_EXTERN) != 0 && tok_kind(db, p) == TOK_IDENT else { return false; }
+    guard inc_i32(p) < limit_tok && tok_kind(db, inc_i32(p)) == TOK_FN else { return false; }
+    return text_of(db, tok_at(db, p).span) == "pure";
+}
+
 fn scan_fn_prefix(
     db:        CompilerDb&,
     start_tok: i32,
@@ -1773,6 +1781,11 @@ fn scan_fn_prefix(
         if k == TOK_FN || k == TOK_THREAD_FN {
             if k == TOK_THREAD_FN { mflags = mflags | FN_MOD_THREAD_FN; }
             return p, mflags, dep_n, ext_n, false, true;
+        }
+        if is_extern_pure_kw(db, p, limit_tok, mflags) {
+            mflags = mflags | FN_MOD_PURE;
+            p = inc_i32(p);
+            continue;
         }
         guard is_fn_modifier(k) else { return -1, 0, -1, -1, false, false; }
         mflags = mflags | mod_bit_for_tok(k);
@@ -1814,7 +1827,10 @@ fn parse_extern_block(db: CompilerDb&, mod_id: i32, lcurly: i32, limit_tok: i32,
     for step in bound {
         guard p < rcurly else { break; }
         if tok_kind(db, p) == TOK_FN {
-            p = max(inc_i32(p), parse_top_fn_ext(db, blk, p, rcurly, FN_MOD_EXTERN, -1, -1));
+            // A member is written without `extern`, `pure fn` with it.
+            let is_pure = p > inc_i32(lcurly) && is_extern_pure_kw(db, dec_i32(p), rcurly, FN_MOD_EXTERN);
+            let mods = if is_pure { FN_MOD_EXTERN | FN_MOD_PURE } else { FN_MOD_EXTERN };
+            p = max(inc_i32(p), parse_top_fn_ext(db, blk, p, rcurly, mods, -1, -1));
         } else {
             p = inc_i32(p);
         }
@@ -1878,7 +1894,6 @@ fn parse_top_item(db: CompilerDb&, file_id: i32, mod_id: i32, cur: i32, limit_to
     }
     let sync = find_stmt_semi_or_sync(db, cur, limit_tok);
     let haz_sp = span_of_range(db, cur, sync);
-    record_diag(db, haz_sp, "unrecognized top-level declaration");
     let haz = new_node(db, AstKind.UnresolvedHazard, haz_sp);
     db.nodes[haz].aux_span = put_text(db, "unrecognized top-level declaration");
     append_child(db, mod_id, haz);

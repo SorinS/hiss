@@ -514,7 +514,7 @@ fn monomorphize_generics(db: CompilerDb&, mono_templates: i32[>..]&, mono_nodes:
 }
 
 fn is_import_diag_msg(msg: const u8[:]) -> bool {
-    return msg == "imported module not found" || msg == "circular import cycle detected";
+    return slice_starts_with(msg, "imported module not found") || msg == "circular import cycle detected";
 }
 
 fn emit_frontend_diag(db: const CompilerDb&, node_id: i32, out: u8[>..]&) -> bool {
@@ -572,8 +572,97 @@ fn prepare_and_analyze_db(
     var mono_nodes:     i32[>..] = [];
     monomorphize_generics(cdb, mono_templates, mono_nodes);
     type_check_all_functions(cdb);
+    classify_consts(cdb, opts.debug_mode);
     analyze_functions_mono(cdb, st, opts.fn_filter[..], mono_templates[..], mono_nodes[..]);
+    settle_emit_skips(cdb, st);
     return !config_has_overflow(cfg);
+}
+
+// What translating or checking a file found. all_translated: nothing left
+// out, no function and no other declaration, which --strict requires.
+// has_errors: the source has an error (a declaration hiss does not parse,
+// say), which the CLI exits 1 on; a skipped function is none. The counts
+// are what the CLI's summary line says (write_run_summary).
+struct RunResult {
+    io_ok:          bool = false,
+    all_translated: bool = false,
+    has_errors:     bool = false,
+    fns:            i32  = 0,
+    fns_translated: i32  = 0,
+    // Of those translated, the extern fns declared opaque.
+    fns_opaque: i32 = 0,
+    // Extern fns whose calls are a Hiss builtin: not declared, not left out.
+    builtin_externs: i32 = 0,
+    structs_left:    i32 = 0,
+    enums_left:      i32 = 0,
+    aliases_left:    i32 = 0,
+    consts_left:     i32 = 0,
+    globals_left:    i32 = 0,
+}
+
+// Counts the functions selected and translated, and the declarations left
+// out by kind (collect_decl_skips), into `r`. An extern fn declared opaque
+// is a function translated, one skipped (with effects, without --io) a
+// function left out, and one whose calls are a Hiss builtin is counted on
+// its own.
+fn tally_run(db: const CompilerDb&, st: const AnalysisState&, decls: const DeclSkip[:], r: RunResult&) {
+    for i in st.plans.len {
+        if st.plans[i].builtin_extern { r.builtin_externs = inc_i32(r.builtin_externs); }
+        guard st.plans[i].selected else { continue; }
+        r.fns = inc_i32(r.fns);
+        guard !st.plans[i].skipped else { continue; }
+        r.fns_translated = inc_i32(r.fns_translated);
+        if is_extern_fn(db, st.plans[i].fn_node) { r.fns_opaque = inc_i32(r.fns_opaque); }
+    }
+    for d in decls {
+        let k = d.kind[..];
+        if k == "struct" { r.structs_left = inc_i32(r.structs_left); }
+        else if k == "enum" { r.enums_left = inc_i32(r.enums_left); }
+        else if k == "type" { r.aliases_left = inc_i32(r.aliases_left); }
+        else if k == "var" { r.globals_left = inc_i32(r.globals_left); }
+        else { r.consts_left = inc_i32(r.consts_left); }
+    }
+}
+
+fn append_left_count(out: u8[>..]&, n: i32, one: const u8[:], many: const u8[:], parts: i32&) {
+    guard n > 0 else { return; }
+    out.append(if parts == 0 { "; left out " } else { ", " });
+    format_int(out, n);
+    out.append(" ");
+    out.append(if n == 1 { one } else { many });
+    parts = inc_i32(parts);
+}
+
+// The line the CLI writes last on stderr for `hiss lean` and `hiss check`:
+// "hiss: translated 3 of 8 functions; left out 5 functions, 1 struct, 1
+// type alias, 1 global", or "...; nothing left out". Extern fns declared
+// opaque are named among those translated, "(2 opaque externs)", and those
+// written as a builtin at the end, "; 1 builtin extern fn".
+fn write_run_summary(r: const RunResult&, out: u8[>..]&) {
+    out.append("hiss: translated ");
+    format_int(out, r.fns_translated);
+    out.append(" of ");
+    format_int(out, r.fns);
+    out.append(if r.fns == 1 { " function" } else { " functions" });
+    if r.fns_opaque > 0 {
+        out.append(" (");
+        format_int(out, r.fns_opaque);
+        out.append(if r.fns_opaque == 1 { " opaque extern)" } else { " opaque externs)" });
+    }
+    var parts: i32 = 0;
+    append_left_count(out, sub_i32(r.fns, r.fns_translated), "function", "functions", parts);
+    append_left_count(out, r.structs_left, "struct", "structs", parts);
+    append_left_count(out, r.enums_left, "enum", "enums", parts);
+    append_left_count(out, r.aliases_left, "type alias", "type aliases", parts);
+    append_left_count(out, r.consts_left, "constant", "constants", parts);
+    append_left_count(out, r.globals_left, "global", "globals", parts);
+    if parts == 0 { out.append("; nothing left out"); }
+    if r.builtin_externs > 0 {
+        out.append("; ");
+        format_int(out, r.builtin_externs);
+        out.append(if r.builtin_externs == 1 { " builtin extern fn" } else { " builtin extern fns" });
+    }
+    out.append("\n");
 }
 
 fn run_pipeline_on_db(
@@ -582,7 +671,7 @@ fn run_pipeline_on_db(
     norm_path: const u8[:],
     out:       u8[>..]&,
     diags:     u8[>..]&,
-) -> bool {
+) -> RunResult {
     var plans:       FnPlan[>..] = [];
     var callees:     i32[>..]    = [];
     var topo:        i32[>..]    = [];
@@ -603,10 +692,14 @@ fn run_pipeline_on_db(
         allow_io:      opts.allow_io,
     };
     let cfg_ok = prepare_and_analyze_db(cdb, opts, st);
-    let clean = emit_lean_module(cdb, st, VERSION, norm_path, opts.ns[..], out, diags);
+    var decls: DeclSkip[>..] = [];
+    collect_decl_skips(cdb, st, decls);
+    let clean = emit_lean_module(cdb, st, decls[..], VERSION, norm_path, opts.ns[..], out, diags);
     let has_fe_err = format_frontend_diags(cdb, diags);
     if !cfg_ok { diags.append("hiss: warning: config buffer overflow\n"); }
-    return clean && !has_fe_err && cfg_ok;
+    var r = RunResult { io_ok: true, all_translated: clean && !has_fe_err && cfg_ok, has_errors: has_fe_err, .. };
+    tally_run(cdb, st, decls[..], r);
+    return r;
 }
 
 // Translates an in-memory Goose source string with explicit options.
@@ -638,7 +731,8 @@ fn lean_of_source_opts(
     var norm_path: u8[>..] = [];
     norm_slashes(path, norm_path);
     add_source_text(cdb, norm_path[..], src, true);
-    return run_pipeline_on_db(cdb, opts, norm_path[..], out, diags);
+    let r = run_pipeline_on_db(cdb, opts, norm_path[..], out, diags);
+    return r.all_translated;
 }
 
 // Translates an in-memory Goose source string into a Lean 4 module (release mode).
@@ -804,6 +898,18 @@ fn lean_of_file_opts(
     out:   u8[>..]&,
     diags: u8[>..]&,
 ) -> bool, bool {
+    let r = lean_of_file_run(path, opts, out, diags);
+    return r.io_ok, r.all_translated;
+}
+
+// Translates a Goose source file on disk with explicit options: what
+// lean_of_file_opts returns, and whether the source has errors.
+fn lean_of_file_run(
+    path:  const u8[:],
+    opts:  const EmitOptions&,
+    out:   u8[>..]&,
+    diags: u8[>..]&,
+) -> RunResult {
     var files:   SourceFile[>..]   = [];
     var text:    u8[>..]           = [];
     var tokens:  Token[>..]        = [];
@@ -827,10 +933,9 @@ fn lean_of_file_opts(
         diags.clear();
         diags.append(path);
         diags.append(": error: failed to read file\n");
-        return false, false;
+        return RunResult { .. };
     }
-    let clean = run_pipeline_on_db(cdb, opts, norm_path[..], out, diags);
-    return true, clean;
+    return run_pipeline_on_db(cdb, opts, norm_path[..], out, diags);
 }
 
 // Translates a Goose source file on disk into a Lean 4 module (release mode).
@@ -853,6 +958,35 @@ fn lean_of_file(
 // Reports translatable and skipped functions for a Goose source file with options.
 // Returns (io_ok, all_translated).
 fn check_file_opts(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&) -> bool, bool {
+    let r = check_file_run(path, opts, report);
+    return r.io_ok, r.all_translated;
+}
+
+// An extern fn, which has no body to translate: `opaque (pure)` or
+// `opaque (io)`, declared opaque (emit/lean.goose write_extern_decl), or
+// `builtin`, whose calls are a Hiss builtin; with its C symbol.
+fn report_extern(cdb: const CompilerDb&, p: const FnPlan, name: const u8[:], report: u8[>..]&) {
+    if p.builtin_extern {
+        report.append("builtin ");
+    } else {
+        report.append(if p.uses_io { "opaque (io) " } else { "opaque (pure) " });
+    }
+    report.append(name);
+    report.append(" = \"");
+    report.append(extern_c_symbol(cdb, p.fn_node));
+    report.append("\"");
+    if p.builtin_extern {
+        report.append(" (");
+        report.append(lean_scalar_builtin_name(name));
+        report.append(")");
+    }
+    report.append("\n");
+}
+
+// Reports translatable and skipped functions, then the other declarations
+// left out: what check_file_opts returns, whether the source has errors,
+// and the counts.
+fn check_file_run(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&) -> RunResult {
     report.clear();
     var files:   SourceFile[>..]   = [];
     var text:    u8[>..]           = [];
@@ -876,7 +1010,7 @@ fn check_file_opts(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&
     guard load_file_into_db(cdb, path, opts, norm_path) else {
         report.append(path);
         report.append(": error: failed to read file\n");
-        return false, false;
+        return RunResult { .. };
     }
     var plans:       FnPlan[>..] = [];
     var callees:     i32[>..]    = [];
@@ -898,11 +1032,16 @@ fn check_file_opts(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&
         allow_io:      opts.allow_io,
     };
     let cfg_ok = prepare_and_analyze_db(cdb, opts, st);
-    var all_ok = cfg_ok && !format_frontend_diags(cdb, report);
+    let has_err = format_frontend_diags(cdb, report);
+    var all_ok = cfg_ok && !has_err;
     for i in st.plans.len {
         let p = st.plans[i];
-        if !p.selected { continue; }
         let name = if p.mono_name.len > 0 { p.mono_name[..] } else { trim_ascii_ws(text_of(cdb, cdb.nodes[p.fn_node].span)) };
+        if p.builtin_extern || (p.selected && !p.skipped && is_extern_fn(cdb, p.fn_node)) {
+            report_extern(cdb, p, name, report);
+            continue;
+        }
+        if !p.selected { continue; }
         if p.skipped {
             all_ok = false;
             report.append("skip ");
@@ -922,7 +1061,32 @@ fn check_file_opts(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&
             report.append("\n");
         }
     }
-    return true, all_ok;
+    var decls: DeclSkip[>..] = [];
+    collect_decl_skips(cdb, st, decls);
+    write_check_decl_lines(cdb, decls[..], report);
+    var r = RunResult { io_ok: true, all_translated: all_ok && decls.len == 0, has_errors: has_err, .. };
+    tally_run(cdb, st, decls[..], r);
+    return r;
+}
+
+// `hiss check`'s line for each declaration left out, after the functions':
+// "skip struct Opt: unsupported field Opt.a: i64? (f.goose:1:15)".
+fn write_check_decl_lines(db: const CompilerDb&, decls: const DeclSkip[:], report: u8[>..]&) {
+    for d in decls {
+        report.append("skip ");
+        report.append(d.kind[..]);
+        report.append(" ");
+        report.append(trim_ascii_ws(text_of(db, d.name)));
+        report.append(": unsupported ");
+        report.append(d.reason[..]);
+        report.append(" (");
+        report.append(file_path_of(db, d.file_id));
+        report.append(":");
+        format_int(report, d.line);
+        report.append(":");
+        format_int(report, d.col);
+        report.append(")\n");
+    }
 }
 
 // Reports translatable and skipped functions for a Goose source file on disk.

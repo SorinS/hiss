@@ -37,6 +37,11 @@ struct FnPlan {
     is_simd:          bool      = false,
     has_float:        bool      = false,
     uses_long_return: bool      = false,
+    // hiss lean --io: an I/O builtin in the body or a callee, so `IO`.
+    uses_io: bool = false,
+    // An extern fn whose calls hiss writes as a Hiss builtin (Hiss.popcount):
+    // not declared, and reported as such (check_extern_header).
+    builtin_extern: bool = false,
 }
 
 const NODE_ABORT_UNKNOWN: u8 = 0;
@@ -55,6 +60,8 @@ struct AnalysisState {
     bounded_loops:  bool = false,
     record_callees: bool = true,
     allow_io:       bool = false,
+    // hiss lean --fn: only the selected functions and what they use.
+    fn_filtered: bool = false,
 }
 
 fn is_scalar_ty_kind(k: TyKind) -> bool {
@@ -84,10 +91,13 @@ fn enum_is_plain(db: const CompilerDb&, sym_id: i32) -> bool {
     return true;
 }
 
+// An enum hiss declares as an inductive type: one with variants (Lean
+// derives no Inhabited for one without), each payload field of a type hiss
+// translates.
 recursive fn enum_is_supported(db: const CompilerDb&, sym_id: i32, depth: i32) -> bool {
     guard depth < 16 && sym_id >= 0 && sym_id < db.symbols.len else { return false; }
     let node_id = db.symbols[sym_id].decl_node;
-    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    guard node_id >= 0 && node_id < db.nodes.len && db.nodes[node_id].first >= 0 else { return false; }
     var f = db.nodes[node_id].first;
     for step in db.nodes.len {
         guard f >= 0 && f < db.nodes.len else { break; }
@@ -144,8 +154,12 @@ recursive fn is_supported_value_ty(db: const CompilerDb&, td: TypeDesc, depth: i
     return false;
 }
 
+// A struct, or a variant's payload, whose fields hiss translates. Not
+// another symbol a literal's name finds (a type alias of a struct).
 recursive fn struct_is_supported(db: const CompilerDb&, sym_id: i32, depth: i32) -> bool {
     guard depth < 16 && sym_id >= 0 && sym_id < db.symbols.len else { return false; }
+    let sk = db.symbols[sym_id].kind;
+    guard sk == SymKind.StructSym || sk == SymKind.VariantSym else { return false; }
     let node_id = db.symbols[sym_id].decl_node;
     guard node_id >= 0 && node_id < db.nodes.len else { return false; }
     var f = db.nodes[node_id].first;
@@ -164,6 +178,16 @@ recursive fn struct_is_supported(db: const CompilerDb&, sym_id: i32, depth: i32)
         f = db.nodes[f].next;
     }
     return true;
+}
+
+// Whether hiss declares a type alias, as an `abbrev` of what it names: a
+// type hiss translates, not a reference. A use of it may still be
+// unsupported (alias_target_desc).
+fn alias_is_declared(db: const CompilerDb&, sym: i32) -> bool {
+    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.TypeAliasSym else { return false; }
+    let tsp = db.symbols[sym].type_span;
+    let td = parse_type_desc(db, text_of(db, tsp), tsp.file_id);
+    return !td.is_ref && is_supported_value_ty(db, td, 0);
 }
 
 // The variant a literal builds (`Shape.Circle { r: 1 }`), or -1.
@@ -209,8 +233,8 @@ fn rest_field_is_filled(db: const CompilerDb&, lit: i32, f: i32) -> bool {
 
 // A name in a field default that hiss writes in the structure declaration:
 // a string, `default<T>()` of a type whose default value Lean gets right, or
-// a scalar or string constant, which the module declares before its types
-// (array constants and functions come after them).
+// a constant the module declares before its types (const_is_early; other
+// constants and functions come after them).
 fn ident_default_in_structure(db: const CompilerDb&, node_id: i32, depth: i32) -> bool {
     let sp = db.nodes[node_id].span;
     let txt = trim_ascii_ws(text_of(db, sp));
@@ -222,14 +246,7 @@ fn ident_default_in_structure(db: const CompilerDb&, node_id: i32, depth: i32) -
         return td.kind != TyKind.Unknown && td.kind != TyKind.Unsupported && default_value_is_exact(db, td, inc_i32(depth));
     }
     let sym = find_symbol_in_file(db, sp.file_id, txt);
-    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym else { return false; }
-    let decl = db.symbols[sym].decl_node;
-    guard decl >= 0 && decl < db.nodes.len && !(db.nodes[decl].kind == AstKind.LetDecl && db.nodes[decl].op_tok == TOK_VAR) else { return false; }
-    let rhs = db.nodes[decl].first;
-    guard rhs < 0 || db.nodes[rhs].kind != AstKind.ArrayLit else { return false; }
-    let tsp = db.symbols[sym].type_span;
-    let td = parse_type_desc(db, text_of(db, tsp), tsp.file_id);
-    return is_scalar_ty_kind(td.kind) || td.kind == TyKind.Void || td.kind == TyKind.ByteSlice;
+    return const_is_declared(db, sym) && !const_is_late(db, sym);
 }
 
 // A literal: an integer, character, bool, float or string.
@@ -415,10 +432,12 @@ recursive fn record_used_type(db: const CompilerDb&, st: AnalysisState&, td: Typ
     }
 }
 
+// A reason is written after "unsupported " (the header, the diagnostics,
+// `hiss check`): one given with the word drops it.
 fn mark_skip(plan: FnPlan&, reason: const u8[:], sp: Span) {
     if plan.skipped { return; }
     plan.skipped = true;
-    copy_bounded_str(plan.skip_reason, reason);
+    copy_bounded_str(plan.skip_reason, if slice_starts_with(reason, "unsupported ") { reason[12..] } else { reason });
     plan.skip_line = sp.line;
     plan.skip_col = sp.col;
 }
@@ -437,6 +456,291 @@ fn push_one_line(buf: u8[..256]&, name: const u8[:]) -> bool {
         gap = false;
         if buf.len >= buf.cap { return false; }
         buf.push(b);
+    }
+    return true;
+}
+
+fn reason_push(buf: u8[..256]&, s: const u8[:]) {
+    for b in s {
+        if buf.len < buf.cap { buf.push(b); }
+    }
+}
+
+// The struct whose field keeps a struct from translating, and that field:
+// for `struct Outer { next: Inner? }`, Outer and `next`; inside the field's
+// own struct if that is why (`struct A { b: B }`). -1, -1 if none.
+recursive fn unsupported_struct_field(db: const CompilerDb&, sym_id: i32, depth: i32) -> i32, i32 {
+    guard depth < 16 && sym_id >= 0 && sym_id < db.symbols.len else { return -1, -1; }
+    let node_id = db.symbols[sym_id].decl_node;
+    guard node_id >= 0 && node_id < db.nodes.len else { return -1, -1; }
+    var f = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard f >= 0 && f < db.nodes.len else { break; }
+        if db.nodes[f].kind == AstKind.FieldDecl && (db.nodes[f].extra_flags & PARAM_FLAG_PAD_FIELD) == 0 {
+            let ftd = parse_type_desc(db, text_of(db, db.nodes[f].aux_span), db.nodes[f].aux_span.file_id);
+            if ftd.is_ref || !is_supported_value_ty(db, ftd, inc_i32(depth)) {
+                let inner = if ftd.kind == TyKind.Struct || ftd.elem_kind == TyKind.Struct { ftd.sym_id } else { -1 };
+                if !ftd.is_ref && inner >= 0 && inner != sym_id {
+                    let s2, f2 = unsupported_struct_field(db, inner, inc_i32(depth));
+                    if f2 >= 0 { return s2, f2; }
+                }
+                return sym_id, f;
+            }
+        }
+        f = db.nodes[f].next;
+    }
+    return -1, -1;
+}
+
+// The name a type is of at its base, past `const`, `&`, `?`, parentheses
+// and array suffixes: `Name` of `const Name&` and of `Name[4]`.
+fn type_base_name(raw: const u8[:]) -> const u8[:] {
+    var t = trim_ascii_ws(raw);
+    for step in 16 {
+        let no_ref, _ = strip_ref_suffix_v2(t);
+        t = trim_ascii_ws(no_ref);
+        if slice_ends_with(t, "?") && t.len > 1 { t = trim_ascii_ws(t[..dec_i64(t.len)]); continue; }
+        if slice_starts_with(t, "const ") { t = trim_ascii_ws(t[6..]); continue; }
+        if t.len >= 2 && t[0] == '(' && t[dec_i64(t.len)] == ')' { t = trim_ascii_ws(t[1..dec_i64(t.len)]); continue; }
+        let lb = if slice_ends_with(t, "]") { find_outer_bracket(t) } else { -1 };
+        if lb > 0 { t = trim_ascii_ws(t[..lb]); continue; }
+        break;
+    }
+    return t;
+}
+
+// The type alias a type names at its base (type_base_name), or -1.
+fn alias_named_in(db: const CompilerDb&, raw: const u8[:], file_id: i32) -> i32 {
+    let sym = find_symbol_in_file(db, file_id, type_base_name(raw));
+    return if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.TypeAliasSym { sym } else { -1 };
+}
+
+// The name a type is of at its base when nothing declares it where it is
+// written (a type of a module not loaded: `Tpm`, `asn1::Tlv`), or "".
+fn unknown_type_named_in(db: const CompilerDb&, raw: const u8[:], file_id: i32) -> const u8[:] {
+    let t = type_base_name(raw);
+    guard is_const_name(t) && ty_kind_from_prim_name_v2(t) == TyKind.Unknown else { return ""; }
+    return if find_symbol_in_file(db, file_id, t) < 0 { t } else { "" };
+}
+
+// Why a type alias does not resolve (alias_target_desc): what it names,
+// "alias of an array type u8[..255]", "alias of u32 in nodes".
+fn push_alias_reason(db: const CompilerDb&, asym: i32, buf: u8[..256]&) {
+    let tsp = db.symbols[asym].type_span;
+    let target = parse_type_desc(db, text_of(db, tsp), tsp.file_id);
+    let is_array = target.array_kind != ArrayKind.None || is_slice_or_buf_ty(target.kind);
+    reason_push(buf, if target.is_ref { "alias of a reference type " } else if is_array { "alias of an array type " } else { "alias of " });
+    let _ = push_one_line(buf, trim_ascii_ws(text_of(db, tsp)));
+}
+
+// A skip reason for a type hiss does not translate: `what` and the type as
+// written, and where a struct is why, the field and its type, which hiss
+// otherwise drops without a word: "parameter type const Outer&: field
+// Outer.next: Inner?"; where an alias is why, what it names.
+fn type_reason(db: const CompilerDb&, what: const u8[:], raw_ty: const u8[:], file_id: i32, td: TypeDesc, buf: u8[..256]&) {
+    buf.clear();
+    reason_push(buf, what);
+    reason_push(buf, " ");
+    let _ = push_one_line(buf, trim_ascii_ws(raw_ty));
+    let asym = if td.kind == TyKind.Unsupported { alias_named_in(db, raw_ty, file_id) } else { -1 };
+    if asym >= 0 {
+        reason_push(buf, ": ");
+        push_alias_reason(db, asym, buf);
+        return;
+    }
+    let unknown = if td.kind == TyKind.Unsupported { unknown_type_named_in(db, raw_ty, file_id) } else { "" };
+    if unknown.len > 0 {
+        reason_push(buf, ": unknown type ");
+        reason_push(buf, unknown);
+        return;
+    }
+    if td.kind == TyKind.Variant || td.elem_kind == TyKind.Variant {
+        reason_push(buf, ": variant type");
+        return;
+    }
+    let esym = if td.kind == TyKind.Enum || td.elem_kind == TyKind.Enum { td.sym_id } else { -1 };
+    if esym >= 0 && !enum_is_supported(db, esym, 0) {
+        let v, f = unsupported_enum_payload(db, esym);
+        let en = db.symbols[esym].decl_node;
+        if v >= 0 {
+            reason_push(buf, ": ");
+            push_variant_reason(db, esym, v, f, buf);
+        } else if en >= 0 && en < db.nodes.len && db.nodes[en].first < 0 {
+            reason_push(buf, ": enum without variants");
+        }
+        return;
+    }
+    let sym = if td.kind == TyKind.Struct || td.elem_kind == TyKind.Struct { td.sym_id } else { -1 };
+    guard sym >= 0 && !struct_is_supported(db, sym, 0) else { return; }
+    push_struct_drop(db, sym, buf);
+}
+
+// Why hiss does not declare a struct: ": field Outer.next: Inner?", the
+// field whose type it does not translate, inside a nested struct if that is
+// why (unsupported_struct_field).
+fn push_struct_drop(db: const CompilerDb&, sym: i32, buf: u8[..256]&) {
+    let s, f = unsupported_struct_field(db, sym, 0);
+    guard f >= 0 else { return; }
+    reason_push(buf, ": ");
+    push_member_reason(db, "field ", s, f, buf);
+}
+
+// "field Opt.a: i64?" or "variant Shape.Circle: field r: Opt": a member
+// of type `sym` (`f`), and the type it has, as written.
+fn push_member_reason(db: const CompilerDb&, what: const u8[:], sym: i32, f: i32, buf: u8[..256]&) {
+    reason_push(buf, what);
+    reason_push(buf, strip_ns_prefix(trim_ascii_ws(text_of(db, db.symbols[sym].name_span))));
+    reason_push(buf, ".");
+    reason_push(buf, trim_ascii_ws(text_of(db, db.nodes[f].span)));
+    reason_push(buf, ": ");
+    let _ = push_one_line(buf, trim_ascii_ws(text_of(db, db.nodes[f].aux_span)));
+}
+
+// A declaration hiss leaves out of the module that is no function: the
+// keyword declaring it (`struct`, `enum`, `type`, `const`, `let`, `var`),
+// its name, why, and where. `hiss check` lists them after the functions,
+// the module's header and the diagnostics after the skipped functions.
+struct DeclSkip {
+    kind:    u8[..8] = [],
+    name:    Span,
+    file_id: i32       = -1,
+    reason:  u8[..256] = [],
+    line:    i32       = 0,
+    col:     i32       = 0,
+}
+
+// The variant and payload field that keep an enum from translating
+// (enum_is_supported), or -1, -1.
+fn unsupported_enum_payload(db: const CompilerDb&, sym: i32) -> i32, i32 {
+    let node_id = db.symbols[sym].decl_node;
+    guard node_id >= 0 && node_id < db.nodes.len else { return -1, -1; }
+    var v = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard v >= 0 && v < db.nodes.len else { break; }
+        var pf = db.nodes[v].first;
+        for ps in db.nodes.len {
+            guard pf >= 0 && pf < db.nodes.len else { break; }
+            if db.nodes[pf].kind == AstKind.FieldDecl {
+                let ftd = parse_type_desc(db, text_of(db, db.nodes[pf].aux_span), db.nodes[pf].aux_span.file_id);
+                if ftd.is_ref || !is_supported_value_ty(db, ftd, 1) { return v, pf; }
+            }
+            pf = db.nodes[pf].next;
+        }
+        v = db.nodes[v].next;
+    }
+    return -1, -1;
+}
+
+// "variant E.V: field v: i64?": the variant of enum `sym` and the payload
+// field (unsupported_enum_payload) that keep it from translating.
+fn push_variant_reason(db: const CompilerDb&, sym: i32, v: i32, f: i32, why: u8[..256]&) {
+    reason_push(why, "variant ");
+    reason_push(why, strip_ns_prefix(trim_ascii_ws(text_of(db, db.symbols[sym].name_span))));
+    reason_push(why, ".");
+    reason_push(why, trim_ascii_ws(text_of(db, db.nodes[v].span)));
+    reason_push(why, ": field ");
+    reason_push(why, trim_ascii_ws(text_of(db, db.nodes[f].span)));
+    reason_push(why, ": ");
+    let _ = push_one_line(why, trim_ascii_ws(text_of(db, db.nodes[f].aux_span)));
+}
+
+// The first field of a struct whose type keeps it from translating, where
+// a report of the struct points; -1 if none.
+fn own_unsupported_field(db: const CompilerDb&, sym: i32) -> i32 {
+    let node_id = db.symbols[sym].decl_node;
+    var f = if node_id >= 0 && node_id < db.nodes.len { db.nodes[node_id].first } else { -1 };
+    for step in db.nodes.len {
+        guard f >= 0 && f < db.nodes.len else { break; }
+        if db.nodes[f].kind == AstKind.FieldDecl && (db.nodes[f].extra_flags & PARAM_FLAG_PAD_FIELD) == 0 {
+            let ftd = parse_type_desc(db, text_of(db, db.nodes[f].aux_span), db.nodes[f].aux_span.file_id);
+            if ftd.is_ref || !is_supported_value_ty(db, ftd, 1) { return f; }
+        }
+        f = db.nodes[f].next;
+    }
+    return -1;
+}
+
+fn push_decl_skip(db: const CompilerDb&, kind: const u8[:], decl: i32, at: i32, reason: const u8[:], out: DeclSkip[>..]&) {
+    let where = if at >= 0 && at < db.nodes.len { db.nodes[at].span } else { db.nodes[decl].span };
+    var d = DeclSkip { name: db.nodes[decl].span, file_id: db.nodes[decl].span.file_id, line: where.line, col: where.col, .. };
+    copy_bounded_str(d.kind, kind);
+    copy_bounded_str(d.reason, reason);
+    out.push(d);
+}
+
+// Why hiss leaves out a struct, an enum or a type alias, and the node that
+// is about; false if it declares it.
+fn type_decl_problem(db: const CompilerDb&, decl: i32, why: u8[..256]&) -> bool, i32 {
+    why.clear();
+    let k = db.nodes[decl].kind;
+    let sym = db.nodes[decl].ref_sym;
+    guard sym >= 0 && sym < db.symbols.len else { reason_push(why, "declaration hiss does not resolve"); return true, -1; }
+    if (k == AstKind.StructDecl || k == AstKind.EnumDecl) && db.nodes[decl].gen_count > 0 {
+        reason_push(why, if k == AstKind.StructDecl { "generic struct" } else { "generic enum" });
+        return true, -1;
+    }
+    if k == AstKind.StructDecl {
+        guard !struct_is_supported(db, sym, 0) else { return false, -1; }
+        let s, f = unsupported_struct_field(db, sym, 0);
+        if f >= 0 { push_member_reason(db, "field ", s, f, why); }
+        else { reason_push(why, "struct hiss does not translate"); }
+        return true, own_unsupported_field(db, sym);
+    }
+    if k == AstKind.EnumDecl {
+        guard !enum_is_supported(db, sym, 0) else { return false, -1; }
+        let v, f = unsupported_enum_payload(db, sym);
+        guard v >= 0 else { reason_push(why, if db.nodes[decl].first < 0 { "enum without variants" } else { "enum hiss does not translate" }); return true, -1; }
+        push_variant_reason(db, sym, v, f, why);
+        return true, f;
+    }
+    guard k == AstKind.TypeAlias && !alias_is_declared(db, sym) else { return false, -1; }
+    let tsp = db.symbols[sym].type_span;
+    type_reason(db, "aliased type", text_of(db, tsp), tsp.file_id, parse_type_desc(db, text_of(db, tsp), tsp.file_id), why);
+    return true, -1;
+}
+
+// Every declaration of the files translated that hiss leaves out of the
+// module, besides functions: structs and enums it does not translate (the
+// field or variant why), type aliases of a type it does not, constants it
+// cannot declare (const_problem), global variables. Under --fn none: the
+// module holds what the selected functions use, and those that use one of
+// these are skipped, naming it.
+fn collect_decl_skips(db: const CompilerDb&, st: const AnalysisState&, out: DeclSkip[>..]&) {
+    out.clear();
+    guard !st.fn_filtered else { return; }
+    var why:   u8[..256] = [];
+    var stack: i32[..32] = [];
+    for fi in db.files.len {
+        guard db.files[fi].is_target else { continue; }
+        let mod_id = db.files[fi].root_node;
+        guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
+        var cur = db.nodes[mod_id].first;
+        for step in db.nodes.len {
+            guard cur >= 0 && cur < db.nodes.len else { break; }
+            let k = db.nodes[cur].kind;
+            let sym = db.nodes[cur].ref_sym;
+            if k == AstKind.StructDecl || k == AstKind.EnumDecl || k == AstKind.TypeAlias {
+                let bad, at = type_decl_problem(db, cur, why);
+                let kw = if k == AstKind.StructDecl { "struct" } else if k == AstKind.EnumDecl { "enum" } else { "type" };
+                if bad { push_decl_skip(db, kw, cur, at, why[..], out); }
+            } else if (k == AstKind.ConstDecl || k == AstKind.LetDecl) && sym >= 0 && sym < db.symbols.len && !const_is_declared(db, sym) {
+                stack.clear();
+                let _, at = const_problem(db, sym, st.debug_mode, stack, why);
+                let kw = if db.symbols[sym].is_var { "var" } else if k == AstKind.ConstDecl { "const" } else { "let" };
+                push_decl_skip(db, kw, cur, at, why[..], out);
+            }
+            cur = db.nodes[cur].next;
+        }
+    }
+}
+
+// Whether a name quoted from source is a name: `a`, `ns::a`, `T.v`. Not
+// text hiss took for one, such as `par for i in xs` or a block argument.
+fn is_name_text(s: const u8[:]) -> bool {
+    guard s.len > 0 else { return false; }
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == ':' || b == '.';
+        if !ok { return false; }
     }
     return true;
 }
@@ -598,13 +902,21 @@ fn check_return_types(db: const CompilerDb&, plan: FnPlan&, has_mut_byte_buf: bo
         let part, tail, has_comma = split_top_type_comma(rest);
         let td = parse_type_desc(db, part, ret_sp.file_id);
         if is_float_ty(td.kind) || is_float_ty(td.elem_kind) { plan.has_float = true; }
-        if td.is_ref || (td.kind == TyKind.ByteBuf && !is_bounded_arr_kind(td.array_kind)) {
-            mark_skip(plan, "unsupported return type", ret_sp);
+        var why: u8[..256] = [];
+        type_reason(db, "return type", part, ret_sp.file_id, td, why);
+        // A reference result is not translated. A growable array result
+        // (`u8[>..]`, `u8[>..<]`, `T[>..]`), alone or among several, is: a
+        // value the caller owns, built in its destination, a returned local
+        // moved, storage reaching it only through `copy` (goose_spec.md
+        // §4.1, §7.3). Nothing aliases it, so it is the `Array` a builder
+        // is, with nothing to write back.
+        if td.is_ref {
+            mark_skip(plan, why[..], ret_sp);
             return false;
         }
         if (td.kind == TyKind.ByteSlice || td.kind == TyKind.Slice) && td.array_kind == ArrayKind.Slice {
             if !td.is_const {
-                mark_skip(plan, "unsupported return type", ret_sp);
+                mark_skip(plan, why[..], ret_sp);
                 return false;
             }
             if has_mut_byte_buf && !slice_ret_avoids_mut_bufs(db, plan.fn_node) {
@@ -613,7 +925,7 @@ fn check_return_types(db: const CompilerDb&, plan: FnPlan&, has_mut_byte_buf: bo
             }
         }
         if !is_supported_value_ty(db, td, 0) {
-            mark_skip(plan, "unsupported return type", ret_sp);
+            mark_skip(plan, why[..], ret_sp);
             return false;
         }
         count = inc_i32(count);
@@ -625,20 +937,64 @@ fn check_return_types(db: const CompilerDb&, plan: FnPlan&, has_mut_byte_buf: bo
     return true;
 }
 
-fn check_fn_header(db: const CompilerDb&, plan: FnPlan&) -> bool {
+// An `extern fn` (goose_spec.md §7.10): a C function, which hiss declares
+// opaque, its type without a body (emit/lean.goose write_extern_decl).
+fn is_extern_fn(db: const CompilerDb&, fn_node: i32) -> bool {
+    return (db.nodes[fn_node].flags & FN_FLAG_EXTERN) != 0 || (db.nodes[fn_node].mod_flags & FN_MOD_EXTERN) != 0;
+}
+
+// `extern pure fn`: no effects, so equal arguments give equal results.
+fn is_pure_extern_fn(db: const CompilerDb&, fn_node: i32) -> bool {
+    return is_extern_fn(db, fn_node) && (db.nodes[fn_node].mod_flags & FN_MOD_PURE) != 0;
+}
+
+// The C symbol of an extern fn: the string after `=` (or, deprecated,
+// after `extern`), else its Goose leaf name (goose_spec.md §7.10).
+fn extern_c_symbol(db: const CompilerDb&, fn_node: i32) -> const u8[:] {
+    let sym_n = db.nodes[fn_node].ext_sym_node;
+    if sym_n >= 0 && sym_n < db.nodes.len { return text_of(db, db.nodes[sym_n].span); }
+    return strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[fn_node].span)));
+}
+
+let EXTERN_EFFECTS_REASON = "extern fn with effects (use --io)";
+
+// An extern fn has no body to check. One whose calls hiss writes as a
+// Hiss builtin (min, popcount, ...) is not declared. `extern pure fn`
+// promises no effects. Any other extern may have some, an abort or a crash
+// in C among them: with --io it is an IO action that may abort, and its
+// callers are IO too (propagate_one_round); without --io it is skipped.
+fn check_extern_header(db: const CompilerDb&, plan: FnPlan&, allow_io: bool) -> bool {
+    let sp = db.nodes[plan.fn_node].span;
+    if is_scalar_builtin_name(trim_ascii_ws(text_of(db, sp))) {
+        plan.selected = false;
+        plan.builtin_extern = true;
+        return false;
+    }
+    if is_pure_extern_fn(db, plan.fn_node) { return true; }
+    guard allow_io else {
+        mark_skip(plan, EXTERN_EFFECTS_REASON, sp);
+        return false;
+    }
+    plan.may_abort = true;
+    plan.uses_io = true;
+    return true;
+}
+
+fn check_fn_header(db: const CompilerDb&, plan: FnPlan&, allow_io: bool) -> bool {
     let flags = db.nodes[plan.fn_node].flags;
     let mflags = db.nodes[plan.fn_node].mod_flags;
     let sp = db.nodes[plan.fn_node].span;
-    if (flags & FN_FLAG_EXTERN) != 0 || (mflags & FN_MOD_EXTERN) != 0 {
-        if is_scalar_builtin_name(trim_ascii_ws(text_of(db, sp))) {
-            plan.selected = false;
-            return false;
-        }
-        mark_skip(plan, "extern fn", sp);
+    if is_extern_fn(db, plan.fn_node) && !check_extern_header(db, plan, allow_io) {
         return false;
     }
     if (flags & FN_FLAG_GENERIC) != 0 || (mflags & FN_MOD_GENERIC) != 0 {
         mark_skip(plan, "generic fn", sp);
+        return false;
+    }
+    // A coroutine's body yields (goose_spec.md §7.16); written as a function,
+    // it lost its `yield`s.
+    if (mflags & FN_MOD_CORO) != 0 {
+        mark_skip(plan, "coro fn", sp);
         return false;
     }
     if (flags & FN_FLAG_RECURSIVE) != 0 || (mflags & FN_MOD_RECURSIVE) != 0 {
@@ -662,7 +1018,9 @@ fn check_fn_header(db: const CompilerDb&, plan: FnPlan&) -> bool {
             let td = parse_type_desc(db, ty_text, db.nodes[child].aux_span.file_id);
             if is_float_ty(td.kind) || is_float_ty(td.elem_kind) { plan.has_float = true; }
             if !is_supported_param_ty(db, td) {
-                mark_skip(plan, "unsupported parameter type", db.nodes[child].span);
+                var why: u8[..256] = [];
+                type_reason(db, "parameter type", ty_text, db.nodes[child].aux_span.file_id, td, why);
+                mark_skip(plan, why[..], db.nodes[child].span);
                 return false;
             }
             if is_mut_ref_param(td) {
@@ -841,9 +1199,66 @@ fn is_extra_pure_builtin(name: const u8[:]) -> bool {
     return false;
 }
 
+// The builtins hiss lean --io translates (and plain hiss lean skips):
+// print and exit, which need `IO`, and format and str, which render values
+// as print does into bytes.
 fn is_io_builtin(name: const u8[:]) -> bool {
     let base = strip_ns_prefix(name);
-    return base == "print" || base == "format" || base == "str";
+    return base == "print" || base == "format" || base == "str" || base == "exit";
+}
+
+fn io_builtin_needs_io(name: const u8[:]) -> bool {
+    let base = strip_ns_prefix(name);
+    return base == "print" || base == "exit";
+}
+
+// Whether print, format and str render a value as Goose does: a byte string
+// as its bytes, an integer or a bool through Lean's toString, which writes
+// them as Goose does. Not a value of a type Goose writes otherwise: a float
+// (Goose writes the shortest decimal that reads back, `0.1`; toString
+// another), an array of another element (`[1, 2]`, not `#[1, 2]`), a
+// struct, an enum, an optional; nor one whose type the sema did not infer,
+// which toString would write as whatever it is.
+fn is_rendered_arg(db: const CompilerDb&, node_id: i32) -> bool {
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.StringLit || k == AstKind.CharLit || k == AstKind.IntLit || k == AstKind.BoolLit { return true; }
+    let tk = db.nodes[node_id].ty_kind;
+    return tk == TyKind.ByteSlice || tk == TyKind.ByteBuf || tk == TyKind.Bool || is_int_or_lit(tk);
+}
+
+// Why hiss lean --io cannot translate a call of an I/O builtin, or "": an
+// argument it does not render, format into something other than a growable
+// byte buffer variable or field, exit without one integer.
+fn io_builtin_call_problem(db: const CompilerDb&, node_id: i32) -> const u8[:], i32 {
+    let base = strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+    var a = db.nodes[node_id].first;
+    if base == "exit" {
+        let ok = a >= 0 && db.nodes[a].next < 0
+            && (is_int_ty(db.nodes[a].ty_kind) || db.nodes[a].ty_kind == TyKind.IntLit || db.nodes[a].kind == AstKind.IntLit);
+        return if ok { "" } else { "io builtin exit without one integer code" }, node_id;
+    }
+    if base == "format" {
+        var root = a;
+        for step in db.nodes.len {
+            guard root >= 0 && db.nodes[root].kind == AstKind.FieldExpr else { break; }
+            root = db.nodes[root].first;
+        }
+        let grows = a >= 0 && db.nodes[a].ty_kind == TyKind.ByteBuf
+            && (db.nodes[a].array_kind == ArrayKind.Grow || db.nodes[a].array_kind == ArrayKind.GrowShrink);
+        guard root >= 0 && db.nodes[root].kind == AstKind.Ident && grows else {
+            return "io builtin format into a value that is not a growable byte buffer", node_id;
+        }
+        a = db.nodes[a].next;
+    }
+    for step in db.nodes.len {
+        guard a >= 0 && a < db.nodes.len else { break; }
+        if !is_rendered_arg(db, a) {
+            let unknown = db.nodes[a].ty_kind == TyKind.Unknown || db.nodes[a].ty_kind == TyKind.Unsupported;
+            return if unknown { "io builtin argument of a type hiss does not infer: " } else { "io builtin argument hiss does not render as Goose does: " }, a;
+        }
+        a = db.nodes[a].next;
+    }
+    return "", -1;
 }
 
 fn check_minmax_builtin(db: const CompilerDb&, node_id: i32) -> bool {
@@ -857,7 +1272,7 @@ fn check_minmax_builtin(db: const CompilerDb&, node_id: i32) -> bool {
 }
 
 fn check_unary_builtin(db: const CompilerDb&, node_id: i32, name: const u8[:], base: const u8[:]) -> bool {
-    if base == "abs" || base == "copy" { return true; }
+    if base == "copy" { return true; }
     let a0 = db.nodes[node_id].first;
     let t0 = if a0 >= 0 { db.nodes[a0].ty_kind } else { TyKind.Unknown };
     if is_bit_builtin(name) {
@@ -898,7 +1313,7 @@ fn check_scalar_builtin_call(db: const CompilerDb&, node_id: i32) -> bool {
     }
     if argc == 1 { return check_unary_builtin(db, node_id, name, base); }
     if argc == 2 { return check_binary_builtin(db, node_id, name, base); }
-    return base == "clamp" && argc == 3;
+    return false;
 }
 
 fn is_alias_sensitive_param(td: TypeDesc) -> bool {
@@ -1145,6 +1560,67 @@ fn check_buf_ufcs_node(db: const CompilerDb&, plan: FnPlan&, node_id: i32, name:
     return true;
 }
 
+// How many results a function declares: `-> A, B` is 2.
+fn decl_result_count(db: const CompilerDb&, fn_node: i32) -> i32 {
+    if db.nodes[fn_node].ret_count > 0 { return db.nodes[fn_node].ret_count; }
+    let raw = trim_ascii_ws(text_of(db, db.nodes[fn_node].aux_span));
+    if raw.len == 0 || raw == "void" { return 0; }
+    var rest = raw;
+    var n: i32 = 0;
+    for step in inc_i64(raw.len) {
+        let _, tail, has_comma = split_top_type_comma(rest);
+        n = inc_i32(n);
+        if !has_comma { break; }
+        rest = tail;
+    }
+    return n;
+}
+
+// Whether an expression's value is used, followed up through what passes
+// it on: a block it ends, an `if` or `match` branch, a `{ }` block. A
+// statement before another drops it, as do a loop's or a `defer`'s body,
+// and `let _ =`; a function body passes it to the function's result (the
+// emitter returns the last statement of a function with results).
+// Anything else uses it: an operand, an argument, a binding, a condition.
+fn value_is_used(db: const CompilerDb&, node_id: i32) -> bool {
+    var cur = node_id;
+    for step in db.nodes.len {
+        let p = db.nodes[cur].parent;
+        guard p >= 0 && p < db.nodes.len else { return false; }
+        let pk = db.nodes[p].kind;
+        let is_block = db.nodes[cur].kind == AstKind.Block;
+        if pk == AstKind.FnDecl { return decl_result_count(db, p) > 0; }
+        if pk == AstKind.Block {
+            guard db.nodes[cur].next < 0 else { return false; }
+        } else if pk == AstKind.ForStmt || pk == AstKind.WhileStmt || pk == AstKind.LoopStmt || pk == AstKind.DeferStmt
+            || pk == AstKind.GuardStmt {
+            return !is_block;
+        } else if pk == AstKind.LetDecl {
+            return trim_ascii_ws(text_of(db, db.nodes[p].span)) != "_";
+        } else if pk == AstKind.IfStmt || pk == AstKind.IfExpr || pk == AstKind.MatchStmt {
+            guard db.nodes[p].first != cur else { return true; }
+        } else if pk != AstKind.MatchArm && pk != AstKind.BlockExpr {
+            return true;
+        }
+        cur = p;
+    }
+    return false;
+}
+
+// Whether a call gives all its results: to `let a, b = f()` or `a, b =
+// f()`, to `return f()`, or to nothing (goose_spec.md §7.1). Anywhere else
+// its value is used, it is the first.
+fn call_gives_all_results(db: const CompilerDb&, node_id: i32) -> bool {
+    let p = db.nodes[node_id].parent;
+    guard p >= 0 && p < db.nodes.len else { return false; }
+    let pk = db.nodes[p].kind;
+    let lhs = trim_ascii_ws(text_of(db, db.nodes[p].span));
+    if pk == AstKind.ReturnStmt && db.nodes[p].first == node_id && db.nodes[node_id].next < 0 { return true; }
+    if pk == AstKind.LetDecl && ((db.nodes[p].extra_flags & LET_FLAG_MULTI) != 0 || slice_find(lhs, ",") >= 0) { return true; }
+    if pk == AstKind.AssignStmt && ((db.nodes[p].flags & ASSIGN_FLAG_MULTI) != 0 || slice_find(lhs, ",") >= 0) { return true; }
+    return !value_is_used(db, node_id);
+}
+
 fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) {
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     let sp = db.nodes[node_id].span;
@@ -1162,19 +1638,25 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
         mark_skip_callee(st.plans[plan_idx], "overload the argument types do not pick: ", name, sp);
         return;
     }
-    let is_ext_builtin = callee_idx >= 0 && callee_idx < st.plans.len
-        && (db.nodes[st.plans[callee_idx].fn_node].flags & FN_FLAG_EXTERN) != 0
-        && check_scalar_builtin_call(db, node_id);
-    if is_ext_builtin {
+    if is_builtin_extern_callee(db, st, node_id, callee_idx) && check_scalar_builtin_call(db, node_id) {
         return;
     }
     if callee_idx < 0 {
         if is_io_builtin(name) && db.nodes[node_id].kind == AstKind.CallExpr {
-            if st.allow_io {
-                st.plans[plan_idx].may_abort = true;
+            guard st.allow_io else {
+                mark_skip_callee(st.plans[plan_idx], "io builtin (use --io) ", name, sp);
                 return;
             }
-            mark_skip_callee(st.plans[plan_idx], "io builtin (use --io) ", name, sp);
+            let problem, at = io_builtin_call_problem(db, node_id);
+            if problem.len > 0 {
+                let quote = if at != node_id { trim_ascii_ws(text_of(db, db.nodes[at].span)) } else { "" };
+                mark_skip_callee(st.plans[plan_idx], problem, quote, db.nodes[at].span);
+                return;
+            }
+            if io_builtin_needs_io(name) {
+                st.plans[plan_idx].may_abort = true;
+                st.plans[plan_idx].uses_io = true;
+            }
             return;
         }
         if check_scalar_builtin_call(db, node_id) {
@@ -1184,17 +1666,88 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
             }
             return;
         }
-        mark_skip_callee(st.plans[plan_idx], "call to unknown or stdlib fn ", name, sp);
+        // abs and clamp, which Hiss does not define, were written as calls
+        // to unknown Lean functions.
+        let base = strip_ns_prefix(name);
+        let unwritten = base == "abs" || base == "clamp";
+        let what = if unwritten { "builtin hiss does not translate: " } else if is_name_text(name) { "call to unknown or stdlib fn " } else { "construct hiss does not parse: " };
+        mark_skip_callee(st.plans[plan_idx], what, name, sp);
+        return;
+    }
+    // Where one value goes, Goose takes the call's first result; hiss would
+    // write the call as all of them.
+    if decl_result_count(db, st.plans[callee_idx].fn_node) > 1 && !call_gives_all_results(db, node_id) {
+        mark_skip_callee(st.plans[plan_idx], "call with several results as a value: ", name, sp);
         return;
     }
     if st.plans[callee_idx].mut_ref_count > 0 {
         if !check_call_mut_ref_aliasing(db, st, st.plans[plan_idx], node_id, callee_idx) {
             return;
         }
+        if !check_extern_ref_args(db, st, plan_idx, node_id, callee_idx) {
+            return;
+        }
     }
     if st.record_callees {
         st.callees.push(callee_idx);
     }
+}
+
+// A call of an extern fn whose calls hiss writes as a Hiss builtin
+// (check_extern_header does not declare it). Any other extern is called as
+// the opaque declaration it is.
+fn is_builtin_extern_callee(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, pidx: i32) -> bool {
+    guard pidx >= 0 && pidx < st.plans.len && is_extern_fn(db, st.plans[pidx].fn_node) else { return false; }
+    return db.nodes[node_id].kind == AstKind.CallExpr && is_scalar_builtin_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+}
+
+// An identifier that may name an element or a field of something larger:
+// a reference parameter of the caller, or a `for &x` binder (an element of
+// what the loop iterates).
+fn arg_may_be_inner_ref(db: const CompilerDb&, arg: i32) -> bool {
+    guard db.nodes[arg].kind == AstKind.Ident else { return false; }
+    let sym = db.nodes[arg].ref_sym;
+    if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ParamSym {
+        let pd = db.symbols[sym].decl_node;
+        guard pd >= 0 && pd < db.nodes.len else { return true; }
+        return parse_type_desc(db, text_of(db, db.nodes[pd].aux_span), db.nodes[pd].aux_span.file_id).is_ref;
+    }
+    let name = trim_ascii_ws(text_of(db, db.nodes[arg].span));
+    var cur = db.nodes[arg].parent;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { return false; }
+        if db.nodes[cur].kind == AstKind.ForStmt && for_ref_binder(db, cur) == name { return true; }
+        cur = db.nodes[cur].parent;
+    }
+    return false;
+}
+
+// The C of an extern fn without `pure` may write past a reference into the
+// array or struct around its referent (it has the pointer: goose-crypto's
+// shim writes a block through a `u64&` to its first word), and hiss writes
+// back the referent only. An element or a field is refused as a mutable
+// argument already (check_call_mut_ref_aliasing), and a reference
+// parameter or a `for &x` binder may be one, so neither is passed to such
+// an extern's reference parameter. `extern pure fn` writes nothing through
+// its parameters (goose_spec.md §7.10).
+fn check_extern_ref_args(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32, callee_idx: i32) -> bool {
+    let fn_n = st.plans[callee_idx].fn_node;
+    guard is_extern_fn(db, fn_n) && !is_pure_extern_fn(db, fn_n) else { return true; }
+    var p = db.nodes[fn_n].first;
+    var a = db.nodes[node_id].first;
+    for step in db.nodes.len {
+        guard p >= 0 && a >= 0 && db.nodes[p].kind == AstKind.ParamDecl else { break; }
+        let ptd = parse_type_desc(db, text_of(db, db.nodes[p].aux_span), db.nodes[p].aux_span.file_id);
+        let is_ref_param = ptd.is_ref && !ptd.is_const && !ptd.is_buf && ptd.kind != TyKind.ByteBuf;
+        if is_ref_param && arg_may_be_inner_ref(db, a) {
+            let what = "reference parameter or for &x binder passed to extern fn ";
+            mark_skip_callee(st.plans[plan_idx], what, trim_ascii_ws(text_of(db, db.nodes[node_id].span)), db.nodes[a].span);
+            return false;
+        }
+        p = db.nodes[p].next;
+        a = db.nodes[a].next;
+    }
+    return true;
 }
 
 recursive fn block_has_defer_hazard(db: const CompilerDb&, node_id: i32) -> bool {
@@ -1235,6 +1788,73 @@ fn block_expr_is_written(db: const CompilerDb&, node_id: i32) -> bool {
     return inner >= 0 && inner < db.nodes.len && db.nodes[inner].next < 0 && !is_stmt_only_kind(db.nodes[inner].kind);
 }
 
+fn match_has_arm(db: const CompilerDb&, match_id: i32) -> bool {
+    var c = db.nodes[match_id].first;
+    for step in db.nodes.len {
+        guard c >= 0 && c < db.nodes.len else { break; }
+        if db.nodes[c].kind == AstKind.MatchArm { return true; }
+        c = db.nodes[c].next;
+    }
+    return false;
+}
+
+// Whether a `break`'s innermost construct it leaves is a `block { ... }`
+// expression (goose_spec.md §6.4), not a loop.
+fn breaks_out_of_block_expr(db: const CompilerDb&, node_id: i32) -> bool {
+    var p = db.nodes[node_id].parent;
+    for step in db.nodes.len {
+        guard p >= 0 && p < db.nodes.len else { return false; }
+        let k = db.nodes[p].kind;
+        if k == AstKind.ForStmt || k == AstKind.WhileStmt || k == AstKind.LoopStmt || k == AstKind.FnDecl { return false; }
+        if k == AstKind.BlockExpr && slice_starts_with(trim_ascii_ws(text_of(db, db.nodes[p].span)), "block") { return true; }
+        p = db.nodes[p].parent;
+    }
+    return false;
+}
+
+// A match arm whose pattern is a `const for` or `const if` (goose_spec.md
+// §8.1), which the emitter would paste into Lean as Goose source.
+recursive fn pattern_is_const_construct(db: const CompilerDb&, pat: i32, depth: i32) -> const u8[:] {
+    guard pat >= 0 && pat < db.nodes.len && depth < 32 else { return ""; }
+    let t = trim_ascii_ws(text_of(db, db.nodes[pat].span));
+    if slice_starts_with(t, "const for") { return "const for arm"; }
+    if slice_starts_with(t, "const if") { return "const if arm"; }
+    var c = db.nodes[pat].first;
+    for step in db.nodes.len {
+        guard c >= 0 && c < db.nodes.len else { break; }
+        let w = pattern_is_const_construct(db, c, inc_i32(depth));
+        if w.len > 0 { return w; }
+        c = db.nodes[c].next;
+    }
+    return "";
+}
+
+fn check_arm_const_construct(db: const CompilerDb&, plan: FnPlan&, arm: i32) -> bool {
+    var pat = db.nodes[arm].extra_start;
+    for step in db.nodes[arm].extra_count {
+        guard pat >= 0 && pat < db.nodes.len else { break; }
+        let w = pattern_is_const_construct(db, pat, 0);
+        if w.len > 0 {
+            mark_skip(plan, w, db.nodes[pat].span);
+            return false;
+        }
+        pat = db.nodes[pat].next;
+    }
+    return true;
+}
+
+// An index or a slice of a value hiss does not take for an array: "index
+// of a value that is no array or slice: p", "... of a type hiss does not
+// infer: x".
+fn mark_skip_not_array(db: const CompilerDb&, plan: FnPlan&, what: const u8[:], base: i32, sp: Span) {
+    var why: u8[..256] = [];
+    reason_push(why, what);
+    let unknown = base < 0 || db.nodes[base].ty_kind == TyKind.Unknown;
+    reason_push(why, if unknown { "of a value of a type hiss does not infer: " } else { "of a value that is no array or slice: " });
+    if base >= 0 { push_quote(why, text_of(db, db.nodes[base].span)); }
+    mark_skip(plan, why[..], sp);
+}
+
 fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) -> bool {
     let k = db.nodes[node_id].kind;
     let sp = db.nodes[node_id].span;
@@ -1245,7 +1865,7 @@ fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) ->
     if k == AstKind.SliceExpr {
         let base = db.nodes[node_id].first;
         if base < 0 || !is_slice_or_buf_ty(db.nodes[base].ty_kind) {
-            mark_skip(plan, "slice expression", sp);
+            mark_skip_not_array(db, plan, "slice ", base, sp);
             return true;
         }
         return false;
@@ -1257,7 +1877,30 @@ fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) ->
         }
         return false;
     }
-    if k == AstKind.UnresolvedHazard { mark_skip(plan, "unrecognized syntax", sp); return true; }
+    // A break with a value lost it (`break 1`); one out of a `block`
+    // expression, which Lean has not, breaks the loop around it or none.
+    if k == AstKind.BreakStmt && (db.nodes[node_id].first >= 0 || breaks_out_of_block_expr(db, node_id)) {
+        mark_skip(plan, if db.nodes[node_id].first >= 0 { "break with a value" } else { "break out of a block expression" }, sp);
+        return true;
+    }
+    // A match whose arms the parser took none of (a `const for` around them
+    // all) was written as its scrutinee alone.
+    if k == AstKind.MatchStmt && !match_has_arm(db, node_id) {
+        mark_skip(plan, "match whose arms hiss does not parse", sp);
+        return true;
+    }
+    // Statements write_stmt has no translation for, which it would drop.
+    if k == AstKind.YieldExpr || k == AstKind.ConstIf || k == AstKind.TrailingBlock {
+        mark_skip(plan, if k == AstKind.YieldExpr { "yield" } else if k == AstKind.ConstIf { "const if" } else { "block argument" }, sp);
+        return true;
+    }
+    if k == AstKind.UnresolvedHazard {
+        var why: u8[..256] = [];
+        reason_push(why, "construct hiss does not parse: ");
+        push_quote(why, text_of(db, sp));
+        mark_skip(plan, why[..], sp);
+        return true;
+    }
     if k == AstKind.ForStmt {
         let flags = db.nodes[node_id].flags;
         if (flags & FOR_FLAG_CONST) != 0 {
@@ -1270,11 +1913,44 @@ fn check_unsupported_kind(db: const CompilerDb&, plan: FnPlan&, node_id: i32) ->
             return true;
         }
         if (flags & FOR_FLAG_RANGE) == 0 && (flags & FOR_FLAG_ELEM) == 0 {
-            mark_skip(plan, "unsupported for loop target", sp);
+            mark_skip(plan, "for loop target", sp);
             return true;
         }
     }
     return false;
+}
+
+// Why hiss does not write a compound assignment (`v *= 2`, `n++`), or "":
+// as binary_problem, on the target: one that is no number (elementwise on
+// an array), or of a type the sema did not infer where the translation
+// depends on it (`/=`, `%=`, shifts, checked arithmetic under --mode debug).
+fn compound_problem(db: const CompilerDb&, node_id: i32, debug: bool) -> const u8[:] {
+    let op = db.nodes[node_id].op_tok;
+    guard op != TOK_ASSIGN && op != TOK_REBIND else { return ""; }
+    let t = db.nodes[node_id].ty_kind;
+    let bitwise = op == TOK_ANDEQ || op == TOK_OREQ || op == TOK_XOREQ;
+    if t == TyKind.Unknown {
+        let by_type = op == TOK_DIVEQ || op == TOK_MODEQ || op == TOK_SHLEQ || op == TOK_SHREQ;
+        let checked = debug && (op == TOK_PLUSEQ || op == TOK_MINUSEQ || op == TOK_MULEQ || op == TOK_INC || op == TOK_DEC);
+        return if by_type || checked { "compound assignment to a value of a type hiss does not infer: " } else { "" };
+    }
+    let ok = is_number_ty(t) || (bitwise && t == TyKind.Bool);
+    return if ok { "" } else { "compound assignment to a value hiss does not take for a number: " };
+}
+
+// The global variable an assignment the sema flagged (ASSIGN_FLAG_GLOBAL)
+// writes: the first of its targets' roots that names one.
+fn global_target_name(db: const CompilerDb&, lhs: const u8[:], file_id: i32) -> const u8[:] {
+    var rest = lhs;
+    for step in inc_i64(lhs.len) {
+        let part, tail, has_comma = split_at_str(rest, ",");
+        let root = place_root_name(part);
+        let sym = find_symbol_in_file(db, file_id, root);
+        if sym >= 0 && sym < db.symbols.len && db.symbols[sym].is_var { return root; }
+        if !has_comma { break; }
+        rest = tail;
+    }
+    return place_root_name(lhs);
 }
 
 fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
@@ -1282,6 +1958,10 @@ fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, n
     let sp = db.nodes[node_id].span;
     if op == TOK_REBIND { mark_skip(plan, "reference rebind .=", sp); return false; }
     let lhs = trim_ascii_ws(text_of(db, sp));
+    if (db.nodes[node_id].flags & ASSIGN_FLAG_GLOBAL) != 0 {
+        mark_skip_callee(plan, "assignment to global mutable variable ", global_target_name(db, lhs, sp.file_id), sp);
+        return false;
+    }
     if (db.nodes[node_id].flags & ASSIGN_FLAG_IMMUT) != 0 {
         mark_skip(plan, "assignment to immutable or loop binding", sp);
         return false;
@@ -1313,6 +1993,11 @@ fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, n
             return false;
         }
     }
+    let problem = compound_problem(db, node_id, st.debug_mode);
+    if problem.len > 0 {
+        mark_skip_callee(plan, problem, lhs, sp);
+        return false;
+    }
     if (op == TOK_DIVEQ || op == TOK_MODEQ) && !is_float_ty(db.nodes[node_id].ty_kind) { plan.may_abort = true; }
     if st.debug_mode && is_signed_ty(db.nodes[node_id].ty_kind) {
         if op == TOK_PLUSEQ || op == TOK_MINUSEQ || op == TOK_MULEQ || op == TOK_INC || op == TOK_DEC {
@@ -1322,78 +2007,307 @@ fn check_assign_stmt(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, n
     return true;
 }
 
-// A constant's initializer leaves Lean no field to fill wrongly: no struct
-// literal with a lit_left_out_field, no `default<T>()` of a type whose
-// default value Lean gets wrong.
-recursive fn init_fills_exactly(db: const CompilerDb&, node_id: i32, depth: i32) -> bool {
-    guard depth < 64 && node_id >= 0 && node_id < db.nodes.len else { return depth < 64; }
-    let k = db.nodes[node_id].kind;
-    if k == AstKind.StructLit && lit_left_out_field(db, node_id) >= 0 { return false; }
-    if k == AstKind.Ident && slice_starts_with(trim_ascii_ws(text_of(db, db.nodes[node_id].span)), "default<") {
-        let tsp = db.nodes[node_id].aux_span;
-        if !default_value_is_exact(db, parse_type_desc(db, text_of(db, tsp), tsp.file_id), 0) { return false; }
+// Appends `s` with each run of whitespace one space, cut to 48 bytes with
+// "...": an expression a reason quotes, which may be long (an array).
+fn push_quote(buf: u8[..256]&, s: const u8[:]) {
+    var short: u8[..256] = [];
+    let _ = push_one_line(short, trim_ascii_ws(s));
+    if short.len <= 48 {
+        reason_push(buf, short[..]);
+        return;
     }
-    var child = db.nodes[node_id].first;
+    reason_push(buf, short[..45]);
+    reason_push(buf, "...");
+}
+
+// "initializer: " `what` and a quote of the node: why a constant's
+// initializer cannot be written in a `def`; returns the node.
+fn init_reason(db: const CompilerDb&, why: u8[..256]&, what: const u8[:], node: i32, tail: const u8[:]) -> i32 {
+    why.clear();
+    reason_push(why, "initializer: ");
+    reason_push(why, what);
+    push_quote(why, text_of(db, db.nodes[node].span));
+    reason_push(why, tail);
+    return node;
+}
+
+// A name in a constant's initializer: a string, `default<T>()` of a type
+// whose default value Lean gets right, or a constant hiss declares; -1, or
+// the node, with why not.
+recursive fn const_ident_problem(db: const CompilerDb&, node: i32, debug: bool, stack: i32[..32]&, why: u8[..256]&) -> i32 {
+    let sp = db.nodes[node].span;
+    let txt = trim_ascii_ws(text_of(db, sp));
+    guard txt.len > 0 && txt[0] != '"' else { return -1; }
+    if slice_starts_with(txt, "default<") {
+        let tsp = db.nodes[node].aux_span;
+        let td = parse_type_desc(db, text_of(db, tsp), tsp.file_id);
+        if td.kind == TyKind.Unknown || td.kind == TyKind.Unsupported {
+            return init_reason(db, why, "default<T>() type ", node, "");
+        }
+        return if default_value_is_exact(db, td, 0) { -1 } else { init_reason(db, why, "default value of ", node, "") };
+    }
+    let sym = find_symbol_in_file(db, sp.file_id, txt);
+    guard sym >= 0 && sym < db.symbols.len else {
+        return init_reason(db, why, if slice_find(txt, "::") >= 0 { "unresolved qualified symbol " } else { "unknown identifier " }, node, "");
+    }
+    let sk = db.symbols[sym].kind;
+    guard sk == SymKind.ConstSym else {
+        return init_reason(db, why, if sk == SymKind.FnSym { "function value " } else { "name of no value " }, node, "");
+    }
+    if db.symbols[sym].is_var { return init_reason(db, why, "global mutable variable ", node, ""); }
+    for s in stack {
+        if s == sym { return init_reason(db, why, "cyclic dependency on constant ", node, ""); }
+    }
+    let fl = db.symbols[sym].sym_flags;
+    if (fl & SYM_FLAG_CONST_DONE) != 0 && (fl & SYM_FLAG_CONST_LEFT) == 0 { return -1; }
+    var inner: u8[..256] = [];
+    let bad, _ = const_problem(db, sym, debug, stack, inner);
+    guard bad else { return -1; }
+    let _ = init_reason(db, why, "constant ", node, ": ");
+    reason_push(why, inner[..]);
+    return node;
+}
+
+// Why a literal leaves Lean a field to fill wrongly (lit_left_out_field):
+// "field default Drop.first", a default the structure does not declare, or
+// "default value of Shape", one Lean's `default` gets wrong.
+fn push_left_out_field(db: const CompilerDb&, lit: i32, lf: i32, buf: u8[..256]&) {
+    if db.nodes[lf].first >= 0 {
+        reason_push(buf, "field default ");
+        reason_push(buf, strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[lit].span))));
+        reason_push(buf, ".");
+        reason_push(buf, trim_ascii_ws(text_of(db, db.nodes[lf].span)));
+        return;
+    }
+    reason_push(buf, "default value of ");
+    let _ = push_one_line(buf, trim_ascii_ws(text_of(db, db.nodes[lf].aux_span)));
+}
+
+// Why hiss does not write a struct or variant literal, in `why`: a struct
+// it does not translate ("struct literal Opt: field Opt.a: i64?"), a
+// variant of an enum it does not ("struct literal E.V: variant E.W: field
+// w: i64?"), a type alias of a struct, a name of no struct. False if it
+// writes it (lit_left_out_field aside).
+fn struct_lit_problem(db: const CompilerDb&, lit: i32, why: u8[..256]&) -> bool {
+    let sp = db.nodes[lit].span;
+    let name = trim_ascii_ws(text_of(db, sp));
+    let sym = find_symbol_in_file(db, sp.file_id, name);
+    let vsym = variant_lit_sym(db, lit);
+    let esym = if vsym >= 0 { db.symbols[vsym].ty_sym } else { -1 };
+    let enum_ok = vsym < 0 || enum_is_supported(db, esym, 0);
+    guard sym < 0 || !struct_is_supported(db, sym, 0) || !enum_ok else { return false; }
+    reason_push(why, "struct literal ");
+    let _ = push_one_line(why, name);
+    if sym < 0 {
+        reason_push(why, ": unknown type");
+    } else if db.symbols[sym].kind == SymKind.TypeAliasSym {
+        reason_push(why, ": type alias of ");
+        let _ = push_one_line(why, trim_ascii_ws(text_of(db, db.symbols[sym].type_span)));
+    } else if db.symbols[sym].kind == SymKind.StructSym || (vsym >= 0 && !struct_is_supported(db, sym, 0)) {
+        push_struct_drop(db, sym, why);
+    } else if esym >= 0 {
+        let v, f = unsupported_enum_payload(db, esym);
+        if v >= 0 {
+            reason_push(why, ": ");
+            push_variant_reason(db, esym, v, f, why);
+        }
+    }
+    return true;
+}
+
+// A struct or variant literal in a constant's initializer: of a struct or
+// enum hiss declares, leaving Lean no field to fill wrongly
+// (lit_left_out_field); -1, or the node, with why not.
+fn const_lit_problem(db: const CompilerDb&, node: i32, why: u8[..256]&) -> i32 {
+    var lit_why: u8[..256] = [];
+    if struct_lit_problem(db, node, lit_why) {
+        why.clear();
+        reason_push(why, "initializer: ");
+        reason_push(why, lit_why[..]);
+        return node;
+    }
+    let lf = lit_left_out_field(db, node);
+    guard lf >= 0 else { return -1; }
+    why.clear();
+    reason_push(why, "initializer: ");
+    push_left_out_field(db, node, lf, why);
+    return node;
+}
+
+// What hiss cannot write of a constant's initializer in a `def`, which Lean
+// evaluates outside `do`: a call, an operation that may abort (an integer
+// `/` or `%`, an index, a debug-checked operation), a name hiss does not
+// declare, a construct that needs a function's body. -1 if nothing, else
+// the node, with why in `why`.
+recursive fn const_init_problem(db: const CompilerDb&, node: i32, debug: bool, stack: i32[..32]&, why: u8[..256]&, depth: i32) -> i32 {
+    guard node >= 0 && node < db.nodes.len else { return -1; }
+    guard depth < 64 else { return init_reason(db, why, "expression nested too deep: ", node, ""); }
+    let k = db.nodes[node].kind;
+    let tk = db.nodes[node].ty_kind;
+    let op = db.nodes[node].op_tok;
+    if is_literal_kind(k) || k == AstKind.NullLit { return -1; }
+    if k == AstKind.Ident { return const_ident_problem(db, node, debug, stack, why); }
+    if k == AstKind.StructLit {
+        let bad = const_lit_problem(db, node, why);
+        if bad >= 0 { return bad; }
+    } else if k == AstKind.FieldExpr {
+        if is_enum_variant_expr(db, node) { return -1; }
+        if tk == TyKind.Unknown || tk == TyKind.Unsupported { return init_reason(db, why, "field of a value of a type hiss does not infer: ", node, ""); }
+    } else if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        return init_reason(db, why, "call to ", node, "");
+    } else if k == AstKind.IndexExpr {
+        return init_reason(db, why, "", node, ", which may abort");
+    } else if k == AstKind.BinaryExpr {
+        if !is_supported_bin_op(op) || tk == TyKind.Unsupported { return init_reason(db, why, "operator hiss does not translate: ", node, ""); }
+        let problem = binary_problem(db, node, debug);
+        if problem.len > 0 { return init_reason(db, why, problem, node, ""); }
+        if (op == TOK_DIV || op == TOK_MOD) && !is_float_ty(tk) { return init_reason(db, why, "", node, ", which may abort"); }
+        if debug && is_debug_checked_bin(op, tk) { return init_reason(db, why, "", node, ", which may abort (--mode debug)"); }
+    } else if k == AstKind.UnaryExpr {
+        let a = db.nodes[node].first;
+        let lit = a >= 0 && db.nodes[a].kind == AstKind.IntLit;
+        if op == TOK_AMP || tk == TyKind.Unsupported { return init_reason(db, why, "operator hiss does not translate: ", node, ""); }
+        let problem = unary_problem(db, node, debug);
+        if problem.len > 0 { return init_reason(db, why, problem, node, ""); }
+        if debug && op == TOK_MINUS && is_signed_ty(tk) && !lit { return init_reason(db, why, "", node, ", which may abort (--mode debug)"); }
+    } else if k == AstKind.CastExpr {
+        if !is_scalar_ty_kind(tk) { return init_reason(db, why, "cast target: ", node, ""); }
+        let problem = cast_problem(db, node);
+        if problem.len > 0 { return init_reason(db, why, problem, node, ""); }
+        let checked = debug && db.nodes[node].cast_mode == CastMode.CheckedAs && !is_float_ty(tk);
+        if checked { return init_reason(db, why, "", node, ", which may abort (--mode debug)"); }
+    } else if k != AstKind.ArrayLit && k != AstKind.FieldDecl {
+        return init_reason(db, why, "construct hiss writes only in a function: ", node, "");
+    }
+    var child = db.nodes[node].first;
     for step in db.nodes.len {
         guard child >= 0 && child < db.nodes.len else { break; }
-        if !init_fills_exactly(db, child, inc_i32(depth)) { return false; }
+        let bad = const_init_problem(db, child, debug, stack, why, inc_i32(depth));
+        if bad >= 0 { return bad; }
+        child = db.nodes[child].next;
+    }
+    return -1;
+}
+
+// Why hiss does not declare a `let` or `const` global, in `why`, and the
+// node that is about: a global variable, a type it does not translate, an
+// initializer it cannot write in a `def` (const_init_problem). False if it
+// declares it.
+recursive fn const_problem(db: const CompilerDb&, sym: i32, debug: bool, stack: i32[..32]&, why: u8[..256]&) -> bool, i32 {
+    why.clear();
+    let decl = db.symbols[sym].decl_node;
+    guard decl >= 0 && decl < db.nodes.len else { reason_push(why, "declaration hiss does not parse"); return true, -1; }
+    if db.symbols[sym].is_var { reason_push(why, "global mutable variable"); return true, decl; }
+    if db.nodes[decl].op_tok == TOK_REBIND { reason_push(why, "reference binding .="); return true, decl; }
+    let rhs = db.nodes[decl].first;
+    guard rhs >= 0 && rhs < db.nodes.len else { reason_push(why, "declaration without a value"); return true, decl; }
+    let tsp = db.symbols[sym].type_span;
+    let raw = trim_ascii_ws(text_of(db, tsp));
+    let td = const_value_desc(db, sym);
+    if raw.len > 0 && (td.is_ref || !is_supported_value_ty(db, td, 0)) {
+        type_reason(db, "type", raw, tsp.file_id, td, why);
+        return true, decl;
+    }
+    if raw.len == 0 && td.kind != TyKind.IntLit && !is_supported_value_ty(db, td, 0) {
+        return true, init_reason(db, why, "value of a type hiss does not translate: ", rhs, "");
+    }
+    guard stack.len < stack.cap else { reason_push(why, "constants nested too deep"); return true, decl; }
+    stack.push(sym);
+    let bad = const_init_problem(db, rhs, debug, stack, why, 0);
+    stack.pop();
+    return bad >= 0, bad;
+}
+
+// Whether a constant's initializer names no type and only constants
+// declared before the module's types: literals, strings, operators and
+// casts over them, `.len` of a string, `default<T>()` of a scalar.
+recursive fn init_is_early(db: const CompilerDb&, node: i32, depth: i32) -> bool {
+    guard node >= 0 && node < db.nodes.len else { return true; }
+    guard depth < 64 else { return false; }
+    let k = db.nodes[node].kind;
+    if is_literal_kind(k) { return true; }
+    if k == AstKind.Ident {
+        let sp = db.nodes[node].span;
+        let txt = trim_ascii_ws(text_of(db, sp));
+        if txt.len > 0 && txt[0] == '"' { return true; }
+        if slice_starts_with(txt, "default<") { return is_scalar_ty_kind(db.nodes[node].ty_kind); }
+        let sym = find_symbol_in_file(db, sp.file_id, txt);
+        return sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && const_is_early(db, sym, inc_i32(depth));
+    }
+    if k == AstKind.FieldExpr {
+        guard trim_ascii_ws(text_of(db, db.nodes[node].aux_span)) == "len" else { return false; }
+    } else if k != AstKind.UnaryExpr && k != AstKind.BinaryExpr && k != AstKind.CastExpr {
+        return false;
+    }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if !init_is_early(db, child, inc_i32(depth)) { return false; }
         child = db.nodes[child].next;
     }
     return true;
 }
 
-// A constant's type: the written one, or for an array literal without one
-// the type the sema gave it from its elements. Any other global without a
-// written type is Void here: an untyped constant or a string.
-fn const_sym_desc(db: const CompilerDb&, sym: i32) -> TypeDesc {
-    let tsp = db.symbols[sym].type_span;
-    let td = parse_type_desc(db, text_of(db, tsp), tsp.file_id);
-    guard td.kind == TyKind.Void else { return td; }
+// Whether a constant may come before the module's types, as a struct
+// field default naming it needs (ident_default_in_structure): a scalar or a
+// string, whose initializer is init_is_early. Any other is declared after
+// them: a struct, an enum, an array.
+recursive fn const_is_early(db: const CompilerDb&, sym: i32, depth: i32) -> bool {
+    guard depth < 32 else { return false; }
+    let td = const_value_desc(db, sym);
+    let string = td.kind == TyKind.ByteSlice && td.array_kind == ArrayKind.Slice;
+    guard td.kind == TyKind.IntLit || is_scalar_ty_kind(td.kind) || string else { return false; }
     let decl = db.symbols[sym].decl_node;
     let rhs = if decl >= 0 && decl < db.nodes.len { db.nodes[decl].first } else { -1 };
-    guard rhs >= 0 && rhs < db.nodes.len && db.nodes[rhs].kind == AstKind.ArrayLit else { return td; }
-    return recorded_const_ty(db, rhs);
+    return init_is_early(db, rhs, depth);
 }
 
-fn is_const_array_sym(db: const CompilerDb&, sym: i32) -> bool {
-    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym else { return false; }
-    let decl_n = db.symbols[sym].decl_node;
-    guard decl_n >= 0 && decl_n < db.nodes.len else { return false; }
-    let dk = db.nodes[decl_n].kind;
-    if dk == AstKind.LetDecl && db.nodes[decl_n].op_tok == TOK_VAR { return false; }
-    guard dk == AstKind.ConstDecl || dk == AstKind.LetDecl else { return false; }
-    let rhs = db.nodes[decl_n].first;
-    guard rhs >= 0 && rhs < db.nodes.len && db.nodes[rhs].kind == AstKind.ArrayLit else { return false; }
-    let td = const_sym_desc(db, sym);
-    if td.elem_kind == TyKind.Struct && !struct_is_supported(db, td.sym_id, 0) {
-        return false;
+// Classifies every `let` and `const` global once, before any function is
+// analyzed (SYM_FLAG_CONST_*): whether hiss declares it, and whether before
+// or after the module's types.
+fn classify_consts(db: CompilerDb&, debug: bool) {
+    var stack: i32[..32] = [];
+    var why:   u8[..256] = [];
+    for i in db.symbols.len {
+        guard db.symbols[i].kind == SymKind.ConstSym else { continue; }
+        stack.clear();
+        let bad, _ = const_problem(db, i as i32, debug, stack, why);
+        var fl = db.symbols[i].sym_flags | SYM_FLAG_CONST_DONE;
+        if bad {
+            fl = fl | SYM_FLAG_CONST_LEFT;
+        } else if !const_is_early(db, i as i32, 0) {
+            fl = fl | SYM_FLAG_CONST_LATE;
+        }
+        db.symbols[i].sym_flags = fl;
     }
-    if !init_fills_exactly(db, rhs, 0) { return false; }
-    if td.elem_kind == TyKind.Variant || (td.elem_kind == TyKind.Enum && !enum_is_supported(db, td.sym_id, 0)) {
-        return false;
-    }
-    return td.array_kind == ArrayKind.Fixed;
+}
+
+// Whether hiss declares a constant: classify_consts said so, or, where it
+// has not run yet, const_problem does.
+recursive fn const_is_declared(db: const CompilerDb&, sym: i32) -> bool {
+    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && !db.symbols[sym].is_var else { return false; }
+    let fl = db.symbols[sym].sym_flags;
+    if (fl & SYM_FLAG_CONST_DONE) != 0 { return (fl & SYM_FLAG_CONST_LEFT) == 0; }
+    var stack: i32[..32] = [];
+    var why:   u8[..256] = [];
+    let bad, _ = const_problem(db, sym, false, stack, why);
+    return !bad;
+}
+
+// Whether a constant comes after the module's types (const_is_early).
+fn const_is_late(db: const CompilerDb&, sym: i32) -> bool {
+    let fl = db.symbols[sym].sym_flags;
+    if (fl & SYM_FLAG_CONST_DONE) != 0 { return (fl & SYM_FLAG_CONST_LATE) != 0; }
+    return !const_is_early(db, sym, 0);
 }
 
 fn record_ident_const(db: const CompilerDb&, st: AnalysisState&, file_id: i32, txt: const u8[:]) {
     let p = trim_ascii_ws(txt);
     guard p.len > 0 && p != "_" && p[0] != '\'' && p[0] != '"' && p[0] != '-' else { return; }
     let sym = find_symbol_in_file(db, file_id, p);
-    if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym {
-        let decl_n = db.symbols[sym].decl_node;
-        if decl_n >= 0 && decl_n < db.nodes.len && db.nodes[decl_n].kind == AstKind.LetDecl && db.nodes[decl_n].op_tok == TOK_VAR {
-            return;
-        }
-        let td = const_sym_desc(db, sym);
-        if is_scalar_ty_kind(td.kind) || td.kind == TyKind.Void {
-            push_unique_i32(st.used_consts, sym);
-        } else if is_const_array_sym(db, sym) {
-            if td.sym_id >= 0 && (is_enum_or_variant_ty(td.elem_kind) || td.elem_kind == TyKind.Struct) {
-                record_used_type(db, st, TypeDesc { kind: td.elem_kind, sym_id: td.sym_id, .. }, 0);
-            }
-            push_unique_i32(st.used_consts, sym);
-        }
-    }
+    guard const_is_declared(db, sym) else { return; }
+    record_used_type(db, st, const_value_desc(db, sym), 0);
+    push_unique_i32(st.used_consts, sym);
 }
 
 // The names in a match pattern that may be constants (goose_spec.md §8.1):
@@ -1456,7 +2370,7 @@ fn check_match_arm_consts(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     for sp in names {
         let p = pat_const_name(text_of(db, sp));
         if !is_const_name(p) || find_symbol_in_file(db, sp.file_id, p) >= 0 { continue; }
-        if slice_find(p, "::") >= 0 { mark_skip(plan, "unresolved qualified symbol", sp); }
+        if slice_find(p, "::") >= 0 { mark_skip_callee(plan, "unresolved qualified symbol ", p, sp); }
         else { mark_skip_callee(plan, "unknown identifier ", p, sp); }
         return false;
     }
@@ -1900,19 +2814,96 @@ fn check_let_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&
         let td = parse_type_desc(db, ann, db.nodes[node_id].aux_span.file_id);
         if is_float_ty(td.kind) || is_float_ty(td.elem_kind) { plan.has_float = true; }
         if !is_supported_value_ty(db, td, 0) {
-            mark_skip(plan, "unsupported local type", sp);
+            var why: u8[..256] = [];
+            type_reason(db, "local type", ann, db.nodes[node_id].aux_span.file_id, td, why);
+            mark_skip(plan, why[..], sp);
             return false;
         }
         record_used_type(db, st, td, 0);
     }
     // Without a written type, a variant literal makes a local of its variant type.
     let rhs = db.nodes[node_id].first;
+    if rhs < 0 && ann.len == 0 {
+        mark_skip_callee(plan, "local without a type or a value: ", text_of(db, sp), sp);
+        return false;
+    }
     let variant_local = ann.len == 0 && rhs >= 0 && db.nodes[rhs].kind == AstKind.StructLit && variant_lit_sym(db, rhs) >= 0;
-    if db.nodes[node_id].ty_kind == TyKind.Unsupported || variant_local {
-        mark_skip(plan, "unsupported local type", sp);
+    if variant_local {
+        mark_skip_callee(plan, "local of a variant type: ", text_of(db, db.nodes[rhs].span), sp);
+        return false;
+    }
+    if db.nodes[node_id].ty_kind == TyKind.Unsupported {
+        mark_skip_callee(plan, "local of a type hiss does not translate: ", text_of(db, sp), sp);
         return false;
     }
     return check_reference_binding(db, st, plan, node_id);
+}
+
+// A value Lean's and Hiss's operators on numbers take: an integer, an
+// untyped integer constant, a float.
+fn is_number_ty(k: TyKind) -> bool {
+    return is_int_or_lit(k) || is_float_ty(k);
+}
+
+fn operand_ty(db: const CompilerDb&, node_id: i32) -> TyKind {
+    return if node_id >= 0 && node_id < db.nodes.len { db.nodes[node_id].ty_kind } else { TyKind.Unknown };
+}
+
+// Why hiss does not write a unary operator, or "": `-` and `~` on a value
+// that is no number (elementwise on an array or a struct, goose_spec.md
+// §6.1), `!` on one that is no bool, and under --mode debug a `-` on a
+// value whose signedness the sema did not infer, which decides the check.
+// `&x` reads `x` (a copy: check_reference_binding refuses writes through).
+fn unary_problem(db: const CompilerDb&, node_id: i32, debug: bool) -> const u8[:] {
+    let op = db.nodes[node_id].op_tok;
+    let ta = operand_ty(db, db.nodes[node_id].first);
+    if op == TOK_AMP || ta == TyKind.Unknown && !(debug && op == TOK_MINUS) { return ""; }
+    if op == TOK_BANG { return if ta == TyKind.Bool { "" } else { "operator on a value hiss does not take for a bool: " }; }
+    if ta == TyKind.Unknown { return "operator on a value of a type hiss does not infer: "; }
+    let ok = if op == TOK_TILDE { is_int_or_lit(ta) } else { is_number_ty(ta) };
+    return if ok { "" } else { "operator on a value hiss does not take for a number: " };
+}
+
+// Why hiss does not write a binary operator, or "": arithmetic, a bitwise
+// operator, a shift or an ordering on a value that is no number
+// (elementwise on arrays and structs, goose_spec.md §6.1); `&&` and `||` on
+// one that is no bool; `/`, `%` and shifts, which it writes for integers or
+// floats, and under --mode debug checked arithmetic, on a value whose type
+// the sema did not infer. Equality takes any type Lean compares.
+fn binary_problem(db: const CompilerDb&, node_id: i32, debug: bool) -> const u8[:] {
+    let op = db.nodes[node_id].op_tok;
+    let a = db.nodes[node_id].first;
+    let ta = operand_ty(db, a);
+    let tb = operand_ty(db, if a >= 0 { db.nodes[a].next } else { -1 });
+    if op == TOK_EQ || op == TOK_NE || op == TOK_REF_EQ || op == TOK_REF_NE { return ""; }
+    if op == TOK_ANDAND || op == TOK_OROR {
+        let ok = (ta == TyKind.Bool || ta == TyKind.Unknown) && (tb == TyKind.Bool || tb == TyKind.Unknown);
+        return if ok { "" } else { "operator on a value hiss does not take for a bool: " };
+    }
+    let bitwise = op == TOK_AMP || op == TOK_PIPE || op == TOK_CARET;
+    let ok_a = ta == TyKind.Unknown || is_number_ty(ta) || (bitwise && ta == TyKind.Bool);
+    let ok_b = tb == TyKind.Unknown || is_number_ty(tb) || (bitwise && tb == TyKind.Bool);
+    guard ok_a && ok_b else { return "operator on a value hiss does not take for a number: "; }
+    guard ta == TyKind.Unknown || tb == TyKind.Unknown else { return ""; }
+    let by_type = op == TOK_DIV || op == TOK_MOD || op == TOK_SHL || op == TOK_SHR;
+    let checked = debug && (op == TOK_PLUS || op == TOK_MINUS || op == TOK_MUL);
+    return if by_type || checked { "operator on a value of a type hiss does not infer: " } else { "" };
+}
+
+// Why hiss does not write a cast, or "": a value that is no number (a
+// bool, an enum) or of a type the sema did not infer, which Hiss.cast,
+// intToFloat and floatToInt, chosen by its type, would take for an integer.
+fn cast_problem(db: const CompilerDb&, node_id: i32) -> const u8[:] {
+    let ta = operand_ty(db, db.nodes[node_id].first);
+    if is_number_ty(ta) { return ""; }
+    return if ta == TyKind.Unknown { "cast of a value of a type hiss does not infer: " } else { "cast of a value hiss does not take for a number: " };
+}
+
+fn mark_skip_quoted(db: const CompilerDb&, plan: FnPlan&, what: const u8[:], node_id: i32) {
+    var why: u8[..256] = [];
+    reason_push(why, what);
+    push_quote(why, text_of(db, db.nodes[node_id].span));
+    mark_skip(plan, why[..], db.nodes[node_id].span);
 }
 
 fn check_op_constraint(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
@@ -1921,20 +2912,26 @@ fn check_op_constraint(db: const CompilerDb&, st: const AnalysisState&, plan: Fn
     if k == AstKind.CastExpr {
         let td = parse_type_desc(db, text_of(db, db.nodes[node_id].aux_span), db.nodes[node_id].aux_span.file_id);
         if !is_scalar_ty_kind(td.kind) {
-            mark_skip(plan, "unsupported cast target", sp);
+            mark_skip(plan, "cast target", sp);
             return false;
         }
+        let problem = cast_problem(db, node_id);
+        if problem.len > 0 { mark_skip_quoted(db, plan, problem, node_id); return false; }
         if st.debug_mode && db.nodes[node_id].cast_mode == CastMode.CheckedAs && !is_float_ty(td.kind) {
             plan.may_abort = true;
         }
     } else if k == AstKind.BinaryExpr {
         let op = db.nodes[node_id].op_tok;
-        if !is_supported_bin_op(op) { mark_skip(plan, "unsupported binary operator", sp); return false; }
+        if !is_supported_bin_op(op) { mark_skip(plan, "binary operator", sp); return false; }
         if db.nodes[node_id].ty_kind == TyKind.Unsupported { mark_skip(plan, "incompatible binary operand types", sp); return false; }
+        let problem = binary_problem(db, node_id, st.debug_mode);
+        if problem.len > 0 { mark_skip_quoted(db, plan, problem, node_id); return false; }
         if (op == TOK_DIV || op == TOK_MOD) && !is_float_ty(db.nodes[node_id].ty_kind) { plan.may_abort = true; }
         if st.debug_mode && is_debug_checked_bin(op, db.nodes[node_id].ty_kind) { plan.may_abort = true; }
     } else if k == AstKind.UnaryExpr {
-        if db.nodes[node_id].ty_kind == TyKind.Unsupported { mark_skip(plan, "unsupported unary operand type", sp); return false; }
+        if db.nodes[node_id].ty_kind == TyKind.Unsupported { mark_skip(plan, "unary operand type", sp); return false; }
+        let problem = unary_problem(db, node_id, st.debug_mode);
+        if problem.len > 0 { mark_skip_quoted(db, plan, problem, node_id); return false; }
         if db.nodes[node_id].op_tok == TOK_MINUS && st.debug_mode && is_signed_ty(db.nodes[node_id].ty_kind) {
             plan.may_abort = true;
         }
@@ -1949,7 +2946,7 @@ fn check_ident_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     if slice_starts_with(txt, "default<") && slice_ends_with(txt, ">()") {
         let dt = db.nodes[node_id].ty_kind;
         if dt == TyKind.Unknown || dt == TyKind.Unsupported {
-            mark_skip(plan, "unsupported default<T>() type", sp);
+            mark_skip(plan, "default<T>() type", sp);
             return false;
         }
         let tsp = db.nodes[node_id].aux_span;
@@ -1961,7 +2958,7 @@ fn check_ident_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     }
     let sym = find_symbol_in_file(db, sp.file_id, txt);
     if sym < 0 && slice_find(txt, "::") >= 0 && slice_find(txt, ".") < 0 {
-        mark_skip(plan, "unresolved qualified symbol", sp);
+        mark_skip_callee(plan, "unresolved qualified symbol ", txt, sp);
         return false;
     }
     // A name that no scope, namespace or file resolves (the HIR pass left
@@ -1969,23 +2966,36 @@ fn check_ident_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     // the emitted Lean would not know either. Not in a monomorphized copy,
     // whose names the HIR pass did not see.
     if !plan.is_mono && sym < 0 && db.nodes[node_id].ref_sym < 0 && slice_find(txt, ".") < 0 {
-        mark_skip_callee(plan, "unknown identifier ", txt, sp);
+        let what = if is_name_text(txt) { "unknown identifier " } else { "construct hiss does not parse: " };
+        mark_skip_callee(plan, what, txt, sp);
         return false;
     }
     if sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym {
-        let decl_n = db.symbols[sym].decl_node;
-        if decl_n >= 0 && decl_n < db.nodes.len && db.nodes[decl_n].kind == AstKind.LetDecl && db.nodes[decl_n].op_tok == TOK_VAR {
-            mark_skip(plan, "global mutable variable", sp);
+        if db.symbols[sym].is_var {
+            mark_skip_callee(plan, "global mutable variable ", txt, sp);
             return false;
         }
-        let td = const_sym_desc(db, sym);
-        if !is_scalar_ty_kind(td.kind) && td.kind != TyKind.Void && !is_const_array_sym(db, sym) {
-            mark_skip(plan, "non-scalar const", sp);
+        if !const_is_declared(db, sym) {
+            mark_skip_const(db, st, plan, sym, txt, sp);
             return false;
         }
     }
     record_ident_const(db, st, sp.file_id, txt);
     return true;
+}
+
+// A use of a constant hiss does not declare: "constant ORIGIN: <why not>"
+// (const_problem), as a use of a struct it does not declare names the field.
+fn mark_skip_const(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, sym: i32, name: const u8[:], sp: Span) {
+    var stack: i32[..32] = [];
+    var inner: u8[..256] = [];
+    let _, _ = const_problem(db, sym, st.debug_mode, stack, inner);
+    var why: u8[..256] = [];
+    reason_push(why, "constant ");
+    let _ = push_one_line(why, name);
+    reason_push(why, ": ");
+    reason_push(why, inner[..]);
+    mark_skip(plan, why[..], sp);
 }
 
 recursive fn subtree_has_return(db: const CompilerDb&, node_id: i32) -> bool {
@@ -2047,7 +3057,7 @@ fn check_node_constraints(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     if k == AstKind.IndexExpr || k == AstKind.SliceExpr {
         let base = db.nodes[node_id].first;
         if base < 0 || !is_slice_or_buf_ty(db.nodes[base].ty_kind) {
-            mark_skip(plan, if k == AstKind.SliceExpr { "slice expression" } else { "non-byte indexing" }, sp);
+            mark_skip_not_array(db, plan, if k == AstKind.SliceExpr { "slice " } else { "index " }, base, sp);
             return false;
         }
         plan.may_abort = true;
@@ -2056,7 +3066,9 @@ fn check_node_constraints(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
     if k == AstKind.CastExpr || k == AstKind.BinaryExpr || k == AstKind.UnaryExpr {
         return check_op_constraint(db, st, plan, node_id);
     }
-    if k == AstKind.MatchArm { return check_arm_binder(db, plan, node_id) && check_match_arm_consts(db, st, plan, node_id); }
+    if k == AstKind.MatchArm {
+        return check_arm_const_construct(db, plan, node_id) && check_arm_binder(db, plan, node_id) && check_match_arm_consts(db, st, plan, node_id);
+    }
     if k == AstKind.Ident { return check_ident_constraint(db, st, plan, node_id); }
     if k == AstKind.StructLit { return check_struct_lit_constraint(db, st, plan, node_id); }
     return true;
@@ -2066,22 +3078,17 @@ fn check_node_constraints(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
 // field to fill wrongly (lit_left_out_field).
 fn check_struct_lit_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPlan&, node_id: i32) -> bool {
     let sp = db.nodes[node_id].span;
+    var why: u8[..256] = [];
+    if struct_lit_problem(db, node_id, why) {
+        mark_skip(plan, why[..], sp);
+        return false;
+    }
     let sym = find_symbol_in_file(db, sp.file_id, trim_ascii_ws(text_of(db, sp)));
-    if sym < 0 || !struct_is_supported(db, sym, 0) {
-        mark_skip(plan, "unsupported struct literal", sp);
-        return false;
-    }
     let lf = lit_left_out_field(db, node_id);
-    if lf >= 0 && db.nodes[lf].first >= 0 {
-        var qn: u8[>..] = [];
-        qn.append(strip_ns_prefix(trim_ascii_ws(text_of(db, sp))));
-        qn.append(".");
-        qn.append(trim_ascii_ws(text_of(db, db.nodes[lf].span)));
-        mark_skip_callee(plan, "field default ", qn[..], sp);
-        return false;
-    }
     if lf >= 0 {
-        mark_skip_callee(plan, "default value of ", trim_ascii_ws(text_of(db, db.nodes[lf].aux_span)), sp);
+        var why: u8[..256] = [];
+        push_left_out_field(db, node_id, lf, why);
+        mark_skip(plan, why[..], sp);
         return false;
     }
     let vsym = variant_lit_sym(db, node_id);
@@ -2187,7 +3194,7 @@ recursive fn walk_left_out_defaults(db: const CompilerDb&, st: AnalysisState&, p
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     guard name != "assert" && !(db.nodes[node_id].kind == AstKind.UfcsCallExpr && is_buf_ufcs_name(name)) else { return; }
     let pidx = find_plan_by_node(db, st, node_id);
-    guard pidx >= 0 && pidx < st.plans.len && (db.nodes[st.plans[pidx].fn_node].flags & FN_FLAG_EXTERN) == 0 else { return; }
+    guard pidx >= 0 && pidx < st.plans.len && !is_builtin_extern_callee(db, st, node_id, pidx) else { return; }
     let fn_node = st.plans[pidx].fn_node;
     let argc = count_call_args(db, node_id);
     let sp = db.nodes[node_id].span;
@@ -2274,6 +3281,28 @@ fn i32_in_slice(arr: const i32[:], val: i32) -> bool {
     return false;
 }
 
+fn push_fn_plan(db: const CompilerDb&, st: AnalysisState&, mono_nodes: const i32[:], fi: i32, cur: i32) {
+    let fn_sym = db.nodes[cur].ref_sym;
+    let plan_idx = st.plans.len as i32;
+    let is_m = i32_in_slice(mono_nodes, cur);
+    var mname: u8[..128] = [];
+    if is_m { copy_bounded_str(mname, trim_ascii_ws(text_of(db, db.nodes[cur].span))); }
+    st.plans.push(FnPlan {
+        fn_node:   cur,
+        fn_sym:    fn_sym,
+        file_id:   fi,
+        selected:  db.files[fi].is_target,
+        mono_name: mname,
+        is_mono:   is_m,
+        ..
+    });
+    if fn_sym >= 0 && fn_sym < st.sym_to_plan.len && st.sym_to_plan[fn_sym] < 0 {
+        st.sym_to_plan[fn_sym] = plan_idx;
+    }
+}
+
+// A plan for every function, those of an `extern "lib" { ... }` block too,
+// which are declared opaque, or skipped, as one declared alone is.
 fn collect_target_fns(db: const CompilerDb&, st: AnalysisState&, mono_nodes: const i32[:]) {
     st.sym_to_plan.clear();
     for s in db.symbols.len { st.sym_to_plan.push(-1); }
@@ -2283,23 +3312,13 @@ fn collect_target_fns(db: const CompilerDb&, st: AnalysisState&, mono_nodes: con
         var cur = db.nodes[mod_id].first;
         for step in db.nodes.len {
             guard cur >= 0 && cur < db.nodes.len else { break; }
-            if db.nodes[cur].kind == AstKind.FnDecl {
-                let fn_sym = db.nodes[cur].ref_sym;
-                let plan_idx = st.plans.len as i32;
-                let is_m = i32_in_slice(mono_nodes, cur);
-                var mname: u8[..128] = [];
-                if is_m { copy_bounded_str(mname, trim_ascii_ws(text_of(db, db.nodes[cur].span))); }
-                st.plans.push(FnPlan {
-                    fn_node:   cur,
-                    fn_sym:    fn_sym,
-                    file_id:   fi as i32,
-                    selected:  db.files[fi].is_target,
-                    mono_name: mname,
-                    is_mono:   is_m,
-                    ..
-                });
-                if fn_sym >= 0 && fn_sym < st.sym_to_plan.len && st.sym_to_plan[fn_sym] < 0 {
-                    st.sym_to_plan[fn_sym] = plan_idx;
+            if db.nodes[cur].kind == AstKind.FnDecl { push_fn_plan(db, st, mono_nodes, fi as i32, cur); }
+            if db.nodes[cur].kind == AstKind.ExternBlock {
+                var ef = db.nodes[cur].first;
+                for estep in db.nodes.len {
+                    guard ef >= 0 && ef < db.nodes.len else { break; }
+                    if db.nodes[ef].kind == AstKind.FnDecl { push_fn_plan(db, st, mono_nodes, fi as i32, ef); }
+                    ef = db.nodes[ef].next;
                 }
             }
             cur = db.nodes[cur].next;
@@ -2582,6 +3601,15 @@ recursive fn dfs_cycle(db: const CompilerDb&, st: AnalysisState&, idx: i32, stac
     st.plans[idx].visit_state = 2;
 }
 
+// A caller of an extern fn skipped for its effects: --io is what it needs.
+fn mark_skip_effects_caller(plan: FnPlan&, name: const u8[:], sp: Span) {
+    var buf: u8[..256] = [];
+    reason_push(buf, "calls extern fn ");
+    let _ = push_one_line(buf, name);
+    reason_push(buf, ", which has effects (use --io)");
+    mark_skip(plan, buf[..], sp);
+}
+
 fn propagate_one_round(db: const CompilerDb&, st: AnalysisState&) -> bool {
     var changed = false;
     for i in st.plans.len {
@@ -2593,12 +3621,21 @@ fn propagate_one_round(db: const CompilerDb&, st: AnalysisState&) -> bool {
             if t < 0 || t >= st.plans.len { continue; }
             if st.plans[t].skipped {
                 let tname = trim_ascii_ws(text_of(db, db.nodes[st.plans[t].fn_node].span));
-                mark_skip_callee(st.plans[i], "calls skipped fn ", tname, db.nodes[st.plans[i].fn_node].span);
+                let sp = db.nodes[st.plans[i].fn_node].span;
+                if st.plans[t].skip_reason[..] == EXTERN_EFFECTS_REASON {
+                    mark_skip_effects_caller(st.plans[i], tname, sp);
+                } else {
+                    mark_skip_callee(st.plans[i], "calls skipped fn ", tname, sp);
+                }
                 changed = true;
                 break;
             }
             if st.plans[t].may_abort && !st.plans[i].may_abort {
                 st.plans[i].may_abort = true;
+                changed = true;
+            }
+            if st.plans[t].uses_io && !st.plans[i].uses_io {
+                st.plans[i].uses_io = true;
                 changed = true;
             }
         }
@@ -2637,8 +3674,8 @@ fn call_node_may_abort(db: const CompilerDb&, st: const AnalysisState&, plan_fn:
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
     let base = strip_ns_prefix(name);
     if k == AstKind.CallExpr {
-        if name == "assert" || is_io_builtin(name) { return true; }
-        if base == "div_euclid" || base == "rem" || base == "abort" || base == "panic" || base == "exit" {
+        if name == "assert" || io_builtin_needs_io(name) { return true; }
+        if base == "div_euclid" || base == "rem" || base == "abort" || base == "panic" {
             return true;
         }
     }
@@ -2738,7 +3775,7 @@ fn close_callee_closure(
                 let t = st.callees[add_i32(cs, k)];
                 if t >= 0 && t < st.plans.len && !st.plans[t].selected && !i32_in_slice(mono_templates, st.plans[t].fn_node) {
                     st.plans[t].selected = true;
-                    check_fn_header(db, st.plans[t]);
+                    check_fn_header(db, st.plans[t], st.allow_io);
                     added = true;
                 }
             }
@@ -2756,6 +3793,7 @@ fn analyze_functions_mono(
 ) {
     collect_target_fns(db, st, mono_nodes);
     let has_filter = trim_ascii_ws(filter_csv).len > 0 && trim_ascii_ws(filter_csv) != "*";
+    st.fn_filtered = has_filter;
     for i in st.plans.len {
         if i32_in_slice(mono_templates, st.plans[i].fn_node) {
             st.plans[i].selected = false;
@@ -2766,13 +3804,21 @@ fn analyze_functions_mono(
         st.plans[i].selected = is_targ && (!has_filter || fn_matches_filter(name, filter_csv));
     }
     for i in st.plans.len {
-        if st.plans[i].selected { check_fn_header(db, st.plans[i]); }
+        if st.plans[i].selected { check_fn_header(db, st.plans[i], st.allow_io); }
     }
     mark_type_overloads(db, st);
     close_callee_closure(db, st, has_filter, mono_templates, mono_nodes);
     mark_overloads(db, st);
     var cyc_stack: i32[>..<] = [];
     for i in st.plans.len { dfs_cycle(db, st, i as i32, cyc_stack); }
+    finish_analysis(db, st);
+}
+
+// After the plans' own skips: skips reach callers and abort effects
+// callees' callers, then the types and constants the rest use, and the
+// order to write them in. Run again when the emitter skips more
+// (settle_emit_skips).
+fn finish_analysis(db: const CompilerDb&, st: AnalysisState&) {
     let max_rounds = add_i32(st.plans.len as i32, 2);
     for round in max_rounds {
         if !propagate_one_round(db, st) { break; }
@@ -2795,7 +3841,11 @@ fn analyze_functions_mono(
         }
     }
     fill_node_abort_cache(db, st);
-    for i in st.plans.len { st.plans[i].visit_state = 0; }
+    st.topo.clear();
+    for i in st.plans.len {
+        st.plans[i].visit_state = 0;
+        st.plans[i].topo_order = -1;
+    }
     for i in st.plans.len { dfs_topo(st, i as i32); }
 }
 
