@@ -794,6 +794,13 @@ fn prepare_and_analyze_db(
     classify_consts(cdb, opts.debug_mode);
     analyze_functions_mono(cdb, st, opts.fn_filter[..], mono_templates[..], mono_nodes[..]);
     settle_emit_skips(cdb, st);
+    // A call constant whose calls are no pure defs is left out, and the
+    // functions naming it skipped, which may leave out more.
+    for round in inc_i64(cdb.symbols.len) {
+        guard settle_call_consts(cdb, st) else { break; }
+        finish_analysis(cdb, st);
+        settle_emit_skips(cdb, st);
+    }
     return !config_has_overflow(cfg);
 }
 
@@ -894,6 +901,7 @@ fn run_pipeline_on_db(
 ) -> RunResult {
     var plans:       FnPlan[>..]    = [];
     var callees:     i32[>..]       = [];
+    var callee_via:  i32[>..]       = [];
     var topo:        i32[>..]       = [];
     var used_types:  i32[>..]       = [];
     var used_consts: i32[>..]       = [];
@@ -904,6 +912,7 @@ fn run_pipeline_on_db(
     var st = AnalysisState {
         plans:         plans,
         callees:       callees,
+        callee_via:    callee_via,
         topo:          topo,
         used_types:    used_types,
         used_consts:   used_consts,
@@ -1238,6 +1247,7 @@ fn check_file_run(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&)
     }
     var plans:       FnPlan[>..]    = [];
     var callees:     i32[>..]       = [];
+    var callee_via:  i32[>..]       = [];
     var topo:        i32[>..]       = [];
     var used_types:  i32[>..]       = [];
     var used_consts: i32[>..]       = [];
@@ -1248,6 +1258,7 @@ fn check_file_run(path: const u8[:], opts: const EmitOptions&, report: u8[>..]&)
     var st = AnalysisState {
         plans:         plans,
         callees:       callees,
+        callee_via:    callee_via,
         topo:          topo,
         used_types:    used_types,
         used_consts:   used_consts,

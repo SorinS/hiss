@@ -65,8 +65,11 @@ const NODE_ABORT_PURE:    u8 = 1;
 const NODE_ABORT_MAY:     u8 = 2;
 
 struct AnalysisState {
-    plans:       FnPlan[>..]&,
-    callees:     i32[>..]&,
+    plans:   FnPlan[>..]&,
+    callees: i32[>..]&,
+    // For each of callees, the constant the caller names whose initializer
+    // calls it (record_const_callees), or -1 for a call of its own.
+    callee_via:  i32[>..]&,
     topo:        i32[>..]&,
     used_types:  i32[>..]&,
     used_consts: i32[>..]&,
@@ -751,6 +754,7 @@ fn collect_decl_skips(db: const CompilerDb&, st: const AnalysisState&, out: Decl
             } else if (k == AstKind.ConstDecl || k == AstKind.LetDecl) && sym >= 0 && sym < db.symbols.len && !const_is_declared(db, sym) {
                 stack.clear();
                 let _, at = const_problem(db, sym, st.debug_mode, stack, why);
+                const_left_reason(db, st, sym, why);
                 let kw = if db.symbols[sym].is_var { "var" } else if k == AstKind.ConstDecl { "const" } else { "let" };
                 push_decl_skip(db, kw, cur, at, why[..], out);
             }
@@ -2741,6 +2745,7 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
     if call_needs_fit(db, st, node_id) { st.plans[plan_idx].may_abort = true; }
     if st.record_callees {
         st.callees.push(callee_idx);
+        st.callee_via.push(-1);
     }
 }
 
@@ -3286,11 +3291,12 @@ fn const_lit_problem(db: const CompilerDb&, node: i32, why: u8[..256]&) -> i32 {
 }
 
 // What hiss cannot write of a constant's initializer in a `def`, which Lean
-// evaluates outside `do`: a call, an operation that may abort (an integer
-// `/` or `%`, an index, a debug-checked operation), a name hiss does not
-// declare, a construct that needs a function's body. -1 if nothing, else
-// the node, with why in `why`.
-recursive fn const_init_problem(db: const CompilerDb&, node: i32, debug: bool, stack: i32[..32]&, why: u8[..256]&, depth: i32) -> i32 {
+// evaluates outside `do`: an operation that may abort (an integer `/` or
+// `%`, an index, a debug-checked operation), a name hiss does not declare,
+// a construct that needs a function's body, and a call unless `calls_ok`
+// (a call constant, which call_const_problem decides once the functions
+// are analyzed). -1 if nothing, else the node, with why in `why`.
+recursive fn const_init_problem(db: const CompilerDb&, node: i32, debug: bool, stack: i32[..32]&, why: u8[..256]&, depth: i32, calls_ok: bool) -> i32 {
     guard node >= 0 && node < db.nodes.len else { return -1; }
     guard depth < 64 else { return init_reason(db, why, "expression nested too deep: ", node, ""); }
     let k = db.nodes[node].kind;
@@ -3305,7 +3311,7 @@ recursive fn const_init_problem(db: const CompilerDb&, node: i32, debug: bool, s
         if is_enum_variant_expr(db, node) { return -1; }
         if tk == TyKind.Unknown || tk == TyKind.Unsupported { return init_reason(db, why, "field of a value of a type hiss does not infer: ", node, ""); }
     } else if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
-        return init_reason(db, why, "call to ", node, "");
+        guard calls_ok else { return init_reason(db, why, "call to ", node, ""); }
     } else if k == AstKind.IndexExpr {
         return init_reason(db, why, "", node, ", which may abort");
     } else if k == AstKind.BinaryExpr {
@@ -3333,7 +3339,7 @@ recursive fn const_init_problem(db: const CompilerDb&, node: i32, debug: bool, s
     var child = db.nodes[node].first;
     for step in db.nodes.len {
         guard child >= 0 && child < db.nodes.len else { break; }
-        let bad = const_init_problem(db, child, debug, stack, why, inc_i32(depth));
+        let bad = const_init_problem(db, child, debug, stack, why, inc_i32(depth), calls_ok);
         if bad >= 0 { return bad; }
         child = db.nodes[child].next;
     }
@@ -3363,8 +3369,11 @@ recursive fn const_problem(db: const CompilerDb&, sym: i32, debug: bool, stack: 
         return true, init_reason(db, why, "value of a type hiss does not translate: ", rhs, "");
     }
     guard stack.len < stack.cap else { reason_push(why, "constants nested too deep"); return true, decl; }
+    // A call constant settle_call_consts left out: its call, as any other.
+    let fl = db.symbols[sym].sym_flags;
+    let calls_ok = (fl & SYM_FLAG_CONST_CALL) == 0 || (fl & SYM_FLAG_CONST_LEFT) == 0;
     stack.push(sym);
-    let bad = const_init_problem(db, rhs, debug, stack, why, 0);
+    let bad = const_init_problem(db, rhs, debug, stack, why, 0, calls_ok);
     stack.pop();
     return bad >= 0, bad;
 }
@@ -3415,7 +3424,10 @@ recursive fn const_is_early(db: const CompilerDb&, sym: i32, depth: i32) -> bool
 
 // Classifies every `let` and `const` global once, before any function is
 // analyzed (SYM_FLAG_CONST_*): whether hiss declares it, and whether before
-// or after the module's types.
+// or after the module's types. A call constant (SYM_FLAG_CONST_CALL), whose
+// initializer calls a function, is declared until settle_call_consts finds
+// a call that is no pure def; it and the constants that name one
+// (SYM_FLAG_CONST_DEFER) are declared among the functions.
 fn classify_consts(db: CompilerDb&, debug: bool) {
     var stack: i32[..32] = [];
     var why:   u8[..256] = [];
@@ -3429,8 +3441,87 @@ fn classify_consts(db: CompilerDb&, debug: bool) {
         } else if !const_is_early(db, i as i32, 0) {
             fl = fl | SYM_FLAG_CONST_LATE;
         }
+        if !bad && init_has_call(db, const_rhs(db, i as i32), 0) { fl = fl | SYM_FLAG_CONST_CALL | SYM_FLAG_CONST_DEFER; }
         db.symbols[i].sym_flags = fl;
     }
+    mark_deferred_consts(db);
+}
+
+// A constant's initializer; -1 if it has none.
+fn const_rhs(db: const CompilerDb&, sym: i32) -> i32 {
+    let decl = db.symbols[sym].decl_node;
+    return if decl >= 0 && decl < db.nodes.len { db.nodes[decl].first } else { -1 };
+}
+
+recursive fn init_has_call(db: const CompilerDb&, node: i32, depth: i32) -> bool {
+    guard node >= 0 && node < db.nodes.len && depth < 64 else { return false; }
+    let k = db.nodes[node].kind;
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr { return true; }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if init_has_call(db, child, inc_i32(depth)) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
+// The constant (a `let` or `const` global) a name in an initializer refers
+// to, or -1.
+fn init_ident_const(db: const CompilerDb&, node: i32) -> i32 {
+    guard db.nodes[node].kind == AstKind.Ident else { return -1; }
+    let sp = db.nodes[node].span;
+    let sym = find_symbol_in_file(db, sp.file_id, trim_ascii_ws(text_of(db, sp)));
+    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && !db.symbols[sym].is_var else { return -1; }
+    return sym;
+}
+
+// The constant a name in an initializer refers to, if it is a constant
+// hiss declares: else -1.
+fn init_named_const(db: const CompilerDb&, node: i32) -> i32 {
+    guard db.nodes[node].kind == AstKind.Ident else { return -1; }
+    let sp = db.nodes[node].span;
+    let sym = find_symbol_in_file(db, sp.file_id, trim_ascii_ws(text_of(db, sp)));
+    return if const_is_declared(db, sym) { sym } else { -1 };
+}
+
+recursive fn init_names_deferred(db: const CompilerDb&, node: i32, depth: i32) -> bool {
+    guard node >= 0 && node < db.nodes.len && depth < 64 else { return false; }
+    let named = init_named_const(db, node);
+    if named >= 0 && (db.symbols[named].sym_flags & SYM_FLAG_CONST_DEFER) != 0 { return true; }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if init_names_deferred(db, child, inc_i32(depth)) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
+// SYM_FLAG_CONST_DEFER on each constant that names a call constant, or one
+// that does.
+fn mark_deferred_consts(db: CompilerDb&) {
+    for round in inc_i64(db.symbols.len) {
+        var changed = false;
+        for i in db.symbols.len {
+            guard db.symbols[i].kind == SymKind.ConstSym else { continue; }
+            let fl = db.symbols[i].sym_flags;
+            guard (fl & SYM_FLAG_CONST_LEFT) == 0 && (fl & SYM_FLAG_CONST_DEFER) == 0 else { continue; }
+            if init_names_deferred(db, const_rhs(db, i as i32), 0) {
+                db.symbols[i].sym_flags = fl | SYM_FLAG_CONST_DEFER;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+}
+
+// Whether a constant hiss declares waits for the functions its initializer
+// calls, itself or through the constants it names: written among the
+// functions, after them (emit_lean_module).
+fn const_is_deferred(db: const CompilerDb&, sym: i32) -> bool {
+    guard sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym else { return false; }
+    return (db.symbols[sym].sym_flags & SYM_FLAG_CONST_DEFER) != 0 && const_is_declared(db, sym);
 }
 
 // Whether hiss declares a constant: classify_consts said so, or, where it
@@ -3459,6 +3550,242 @@ fn record_ident_const(db: const CompilerDb&, st: AnalysisState&, file_id: i32, t
     guard const_is_declared(db, sym) else { return; }
     record_used_type(db, st, const_value_desc(db, sym), 0);
     push_unique_i32(st.used_consts, sym);
+    if st.record_callees && const_is_deferred(db, sym) { record_const_callees(db, st, sym, const_rhs(db, sym), 0); }
+}
+
+// A constant whose initializer calls functions (SYM_FLAG_CONST_CALL) is a
+// Lean def of that initializer where it means what Goose's global does.
+// Goose runs the initializer once, before main, after the globals declared
+// before it (goose_spec.md §11.1), and a program that names a global before
+// its initializer has run does not compile; an initializer that aborts ends
+// the program there, with no value. So each function called must be one
+// hiss writes as a pure def: not skipped, unable to abort, without I/O,
+// writing no reference parameter, with one result the constant's type takes
+// as it is, reading no global variable (whose value then depends on the
+// initializers before), and out of any call cycle (the constant is written
+// after it). Why not, in `why`; false if it is. `full` adds what is known
+// only once the analysis settled: call cycles and global variables.
+recursive fn call_const_problem(db: const CompilerDb&, st: const AnalysisState&, sym: i32, why: u8[..256]&, full: bool, depth: i32) -> bool {
+    guard depth < 16 else { why.clear(); reason_push(why, "constants nested too deep"); return true; }
+    return call_init_problem(db, st, sym, const_rhs(db, sym), why, full, depth, 0);
+}
+
+recursive fn call_init_problem(
+    db:    const CompilerDb&,
+    st:    const AnalysisState&,
+    sym:   i32,
+    node:  i32,
+    why:   u8[..256]&,
+    full:  bool,
+    depth: i32,
+    nest:  i32,
+) -> bool {
+    guard node >= 0 && node < db.nodes.len && nest < 64 else { return false; }
+    let k = db.nodes[node].kind;
+    if (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) && const_call_problem(db, st, sym, node, why, full) { return true; }
+    let named = init_ident_const(db, node);
+    if named >= 0 && (db.symbols[named].sym_flags & SYM_FLAG_CONST_DEFER) != 0 {
+        var inner: u8[..256] = [];
+        if call_const_problem(db, st, named, inner, full, inc_i32(depth)) {
+            let _ = init_reason(db, why, "constant ", node, ": ");
+            reason_push(why, inner[..]);
+            return true;
+        }
+    }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if call_init_problem(db, st, sym, child, why, full, depth, inc_i32(nest)) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
+// Why one call of a call constant's initializer is no value Lean can take
+// for it (call_const_problem); false if it is.
+fn const_call_problem(db: const CompilerDb&, st: const AnalysisState&, sym: i32, call: i32, why: u8[..256]&, full: bool) -> bool {
+    let p = find_plan_by_node(db, st, call);
+    guard p >= 0 else { return init_reason(db, why, "call to ", call, ", no function of the program") >= 0; }
+    let plan = st.plans[p];
+    let f = plan.fn_node;
+    if is_generic_template(db, f) { return init_reason(db, why, "call to ", call, ", a generic call no instance took") >= 0; }
+    if plan.std_decl || plan.std_model || plan.builtin_extern || is_extern_fn(db, f) {
+        return init_reason(db, why, "call to ", call, ", std's or an extern fn") >= 0;
+    }
+    if !plan.selected || plan.skipped { return init_reason(db, why, "call to ", call, ", which hiss skips") >= 0; }
+    if plan.uses_io { return init_reason(db, why, "call to ", call, ", which does I/O") >= 0; }
+    if plan.may_abort || call_needs_fit(db, st, call) { return init_reason(db, why, "call to ", call, ", which may abort") >= 0; }
+    if plan.mut_ref_count > 0 { return init_reason(db, why, "call to ", call, ", which writes a reference parameter") >= 0; }
+    if decl_result_count(db, f) != 1 { return init_reason(db, why, "call to ", call, ", which has no single result") >= 0; }
+    if call == const_rhs(db, sym) && !const_call_type_fits(db, sym, f) {
+        return init_reason(db, why, "call to ", call, ", whose result the constant's type converts") >= 0;
+    }
+    guard full else { return false; }
+    if plan.cycle >= 0 { return init_reason(db, why, "call to ", call, ", of a call cycle") >= 0; }
+    if plan_reaches_globals(db, st, p) { return init_reason(db, why, "call to ", call, ", which reads a global variable") >= 0; }
+    return false;
+}
+
+// The first result type a function declares, and the file it is written in.
+fn fn_result_text(db: const CompilerDb&, fn_node: i32) -> const u8[:], i32 {
+    if db.nodes[fn_node].ret_count > 0 {
+        let rt0 = db.nodes[fn_node].ret_start;
+        if rt0 >= 0 && rt0 < db.nodes.len { return text_of(db, db.nodes[rt0].span), db.nodes[rt0].span.file_id; }
+    }
+    let p0, _, _ = split_top_type_comma(trim_ascii_ws(text_of(db, db.nodes[fn_node].aux_span)));
+    return p0, db.nodes[fn_node].aux_span.file_id;
+}
+
+// Whether a call constant's type takes its call's result as it is: it has
+// no written type, or the result's own; a scalar may widen (§6.3), which
+// never aborts. An array adapted to another length or capacity may abort
+// (§3.3), and hiss writes no other conversion.
+fn const_call_type_fits(db: const CompilerDb&, sym: i32, fn_node: i32) -> bool {
+    let tsp = db.symbols[sym].type_span;
+    let raw = trim_ascii_ws(text_of(db, tsp));
+    guard raw.len > 0 else { return true; }
+    let ct = parse_type_desc(db, raw, tsp.file_id);
+    let rtxt, rfile = fn_result_text(db, fn_node);
+    let rt = parse_type_desc(db, rtxt, rfile);
+    guard !ct.is_ref && !rt.is_ref else { return false; }
+    if is_scalar_ty_kind(ct.kind) && is_scalar_ty_kind(rt.kind) { return true; }
+    return ct.kind == rt.kind && ct.sym_id == rt.sym_id && ct.elem_kind == rt.elem_kind
+        && ct.array_kind == rt.array_kind && ct.static_len == rt.static_len;
+}
+
+// Whether a name in a body is a global variable's, as check_ident_constraint
+// finds one.
+fn node_names_global_var(db: const CompilerDb&, node: i32) -> bool {
+    guard db.nodes[node].kind == AstKind.Ident else { return false; }
+    let rs = db.nodes[node].ref_sym;
+    if rs >= 0 && rs < db.symbols.len && db.symbols[rs].is_var && db.symbols[rs].scope_depth == 0
+        && (db.symbols[rs].kind == SymKind.ConstSym || db.symbols[rs].kind == SymKind.LocalSym) {
+        return true;
+    }
+    let sp = db.nodes[node].span;
+    let sym = find_symbol_in_file(db, sp.file_id, trim_ascii_ws(text_of(db, sp)));
+    return sym >= 0 && sym < db.symbols.len && db.symbols[sym].kind == SymKind.ConstSym && db.symbols[sym].is_var;
+}
+
+recursive fn subtree_names_global_var(db: const CompilerDb&, node: i32) -> bool {
+    guard node >= 0 && node < db.nodes.len else { return false; }
+    if node_names_global_var(db, node) { return true; }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        if subtree_names_global_var(db, child) { return true; }
+        child = db.nodes[child].next;
+    }
+    return false;
+}
+
+// Whether a function, or one it calls, names a global variable.
+fn plan_reaches_globals(db: const CompilerDb&, st: const AnalysisState&, root: i32) -> bool {
+    var seen: u8[>..]  = [];
+    var work: i32[>..] = [];
+    for i in st.plans.len { seen.push(0); }
+    seen[root] = 1;
+    work.push(root);
+    for step in inc_i64(st.plans.len) {
+        guard work.len > 0 else { break; }
+        let p = work.pop();
+        if subtree_names_global_var(db, st.plans[p].body_node) { return true; }
+        let cs = st.plans[p].callee_start;
+        let cc = st.plans[p].callee_count;
+        for k in cc {
+            let t = st.callees[add_i32(cs, k)];
+            if t >= 0 && t < st.plans.len && seen[t] == 0 {
+                seen[t] = 1;
+                work.push(t);
+            }
+        }
+    }
+    return false;
+}
+
+// Leaves out each call constant whose calls are no pure defs, now that the
+// functions are analyzed (call_const_problem), and each constant naming one
+// left out; true if it left any out, whose users are then skipped by
+// another round of the analysis (prepare_and_analyze_db).
+fn settle_call_consts(db: CompilerDb&, st: const AnalysisState&) -> bool {
+    var any = false;
+    var stack: i32[..32] = [];
+    var why:   u8[..256] = [];
+    for round in inc_i64(db.symbols.len) {
+        var changed = false;
+        for i in db.symbols.len {
+            guard db.symbols[i].kind == SymKind.ConstSym else { continue; }
+            let fl = db.symbols[i].sym_flags;
+            guard (fl & SYM_FLAG_CONST_DONE) != 0 && (fl & SYM_FLAG_CONST_LEFT) == 0 && (fl & SYM_FLAG_CONST_DEFER) != 0 else { continue; }
+            stack.clear();
+            let named_bad, _ = const_problem(db, i as i32, st.debug_mode, stack, why);
+            if named_bad || ((fl & SYM_FLAG_CONST_CALL) != 0 && call_const_problem(db, st, i as i32, why, true, 0)) {
+                db.symbols[i].sym_flags = fl | SYM_FLAG_CONST_LEFT;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+        any = true;
+    }
+    return any;
+}
+
+// Before the callee closure: the functions the call constants of the files
+// translated call, which the module declares whether or not a function
+// uses them (declare_target_decls).
+fn select_target_const_callees(db: const CompilerDb&, st: AnalysisState&) {
+    for i in db.symbols.len {
+        guard db.symbols[i].kind == SymKind.ConstSym && const_is_deferred(db, i as i32) else { continue; }
+        let decl = db.symbols[i].decl_node;
+        guard decl >= 0 && decl < db.nodes.len else { continue; }
+        let fid = db.nodes[decl].span.file_id;
+        guard fid >= 0 && fid < db.files.len && db.files[fid].is_target else { continue; }
+        select_init_callees(db, st, const_rhs(db, i as i32), 0);
+    }
+}
+
+recursive fn select_init_callees(db: const CompilerDb&, st: AnalysisState&, node: i32, depth: i32) {
+    guard node >= 0 && node < db.nodes.len && depth < 64 else { return; }
+    let k = db.nodes[node].kind;
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        let p = find_plan_by_node(db, st, node);
+        if p >= 0 && !st.plans[p].selected && !is_generic_template(db, st.plans[p].fn_node) {
+            st.plans[p].selected = true;
+            check_fn_header(db, st.plans[p], st.allow_io);
+        }
+    }
+    let named = init_named_const(db, node);
+    if named >= 0 && const_is_deferred(db, named) { select_init_callees(db, st, const_rhs(db, named), inc_i32(depth)); }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        select_init_callees(db, st, child, inc_i32(depth));
+        child = db.nodes[child].next;
+    }
+}
+
+// The functions a call constant's initializer calls, itself or through the
+// constants it names, as callees of the function naming the constant `via`
+// (callee_via): that function needs them written before the constant, and
+// is skipped where one is no pure def (propagate_one_round).
+recursive fn record_const_callees(db: const CompilerDb&, st: AnalysisState&, via: i32, node: i32, depth: i32) {
+    guard node >= 0 && node < db.nodes.len && depth < 64 else { return; }
+    let k = db.nodes[node].kind;
+    if k == AstKind.CallExpr || k == AstKind.UfcsCallExpr {
+        let p = find_plan_by_node(db, st, node);
+        if p >= 0 {
+            st.callees.push(p);
+            st.callee_via.push(via);
+        }
+    }
+    let named = init_named_const(db, node);
+    if named >= 0 && const_is_deferred(db, named) { record_const_callees(db, st, via, const_rhs(db, named), inc_i32(depth)); }
+    var child = db.nodes[node].first;
+    for step in db.nodes.len {
+        guard child >= 0 && child < db.nodes.len else { break; }
+        record_const_callees(db, st, via, child, inc_i32(depth));
+        child = db.nodes[child].next;
+    }
 }
 
 // The names in a match pattern that may be constants (goose_spec.md §8.1):
@@ -5861,15 +6188,27 @@ fn check_ident_constraint(db: const CompilerDb&, st: AnalysisState&, plan: FnPla
 // A use of a constant hiss does not declare: "constant ORIGIN: <why not>"
 // (const_problem), as a use of a struct it does not declare names the field.
 fn mark_skip_const(db: const CompilerDb&, st: const AnalysisState&, plan: FnPlan&, sym: i32, name: const u8[:], sp: Span) {
-    var stack: i32[..32] = [];
     var inner: u8[..256] = [];
-    let _, _ = const_problem(db, sym, st.debug_mode, stack, inner);
+    const_left_reason(db, st, sym, inner);
     var why: u8[..256] = [];
     reason_push(why, "constant ");
     let _ = push_one_line(why, name);
     reason_push(why, ": ");
     reason_push(why, inner[..]);
     mark_skip(plan, why[..], sp);
+}
+
+// Why hiss does not declare a constant: for a call constant settle_call_consts
+// left out, or one naming such, which call is no pure def
+// (call_const_problem); else what const_problem says.
+fn const_left_reason(db: const CompilerDb&, st: const AnalysisState&, sym: i32, why: u8[..256]&) {
+    let fl = db.symbols[sym].sym_flags;
+    if (fl & SYM_FLAG_CONST_DEFER) != 0 && (fl & SYM_FLAG_CONST_LEFT) != 0 {
+        why.clear();
+        if call_const_problem(db, st, sym, why, true, 0) { return; }
+    }
+    var stack: i32[..32] = [];
+    let _, _ = const_problem(db, sym, st.debug_mode, stack, why);
 }
 
 recursive fn subtree_has_return(db: const CompilerDb&, node_id: i32) -> bool {
@@ -6553,6 +6892,16 @@ fn propagate_one_round(db: const CompilerDb&, st: AnalysisState&) -> bool {
         for k in cc {
             let t = st.callees[add_i32(cs, k)];
             if t < 0 || t >= st.plans.len { continue; }
+            // A function a constant the caller names calls: its skip, abort
+            // or I/O leaves the constant out, and skips the caller naming it.
+            let via = st.callee_via[add_i32(cs, k)];
+            if via >= 0 {
+                if mark_skip_const_call(db, st, i as i32, via) {
+                    changed = true;
+                    break;
+                }
+                continue;
+            }
             if st.plans[t].skipped {
                 let tname = trim_ascii_ws(text_of(db, db.nodes[st.plans[t].fn_node].span));
                 let sp = db.nodes[st.plans[i].fn_node].span;
@@ -6575,6 +6924,20 @@ fn propagate_one_round(db: const CompilerDb&, st: AnalysisState&) -> bool {
         }
     }
     return changed;
+}
+
+// Skips the function at `i`, which names the call constant `via`, where a
+// call of the constant's initializer is no pure def (call_const_problem).
+fn mark_skip_const_call(db: const CompilerDb&, st: AnalysisState&, i: i32, via: i32) -> bool {
+    var inner: u8[..256] = [];
+    guard call_const_problem(db, st, via, inner, false, 0) else { return false; }
+    var why: u8[..256] = [];
+    reason_push(why, "constant ");
+    let _ = push_one_line(why, trim_ascii_ws(text_of(db, db.symbols[via].name_span)));
+    reason_push(why, ": ");
+    reason_push(why, inner[..]);
+    mark_skip(st.plans[i], why[..], db.nodes[st.plans[i].fn_node].span);
+    return true;
 }
 
 recursive fn dfs_topo(st: AnalysisState&, idx: i32) {
@@ -6833,6 +7196,7 @@ fn close_callee_closure(
     let max_rounds = add_i32(st.plans.len as i32, 2);
     for round in max_rounds {
         st.callees.clear();
+        st.callee_via.clear();
         for i in st.plans.len {
             if st.plans[i].selected { collect_fn_callees(db, st, i as i32); }
             else { st.plans[i].callee_start = 0; st.plans[i].callee_count = 0; }
@@ -6928,6 +7292,7 @@ fn analyze_functions_mono(
     }
     prepare_std_models(db, st);
     mark_type_overloads(db, st);
+    if !has_filter { select_target_const_callees(db, st); }
     close_callee_closure(db, st, has_filter, mono_templates, mono_nodes);
     apply_view_skips(st);
     mark_overloads(db, st);
