@@ -160,7 +160,10 @@ destination may narrow (a call meeting a bare `T` the function returns,
 would read as another type. A refused call keeps pointing at the generic
 function, so that hiss's own overload pick does not take a concrete one goose
 does not call. The byte-buffer specialization of a single `B&` parameter
-applies only to a generic function no call instantiated. `sema/types.goose` keeps binary arithmetic at operand
+applies only to a generic function no call instantiated. A generic function
+is written only as its instances, under their own names, so it is no
+overload of its name's concrete functions: `fetch` beside `fetch<S>` (the
+same parameters and a function value) keeps its name and is not skipped. `sema/types.goose` keeps binary arithmetic at operand
 width before applying implicit widening (`b - '0'` wraps at `u8` before widening
 to `UInt32`), skips `buf.cap` on growable buffers, allows returning non-aliasing
 `const` input slices alongside mutable buffer params, and types implicit tail
