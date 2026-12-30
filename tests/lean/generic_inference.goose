@@ -22,6 +22,7 @@
 // CHECK: partial_type_args_skip_ok
 // CHECK: refused_call_skip_ok
 // CHECK: type_overload_name_ok
+// CHECK: twin_overload_ok
 // CHECK: cross_ns_type_arg_ok
 // CHECK: shadowed_type_arg_skip_ok
 // CHECK: same_name_templates_ok
@@ -116,7 +117,7 @@ fn explicit_cases() {
     print("explicit_instances_apart_ok");
     // An instance at a global struct takes another name than a concrete
     // overload of that struct, which a type overload names `g__Key`.
-    translate("struct Key { k: i64 }\nfn g<K>(k: const K&) -> i64 { return 1; }\nfn g(k: Key) -> i64 { return 2; }\nfn h(n: i64) -> i64 { let k = Key { k: n }; return g<Key>(k) * 10 + g(k); }\n", out);
+    translate("struct Key { k: i64 }\nstruct Other { o: i64 }\nfn g<K>(k: const K&) -> i64 { return 1; }\nfn g(k: Key) -> i64 { return 2; }\nfn g(k: Other) -> i64 { return 3; }\nfn h(n: i64) -> i64 { let k = Key { k: n }; return g<Key>(k) * 10 + g(k); }\n", out);
     require(out[..], "def g__Key (k : Key) : Int64 := Id.run do\n  return 2", "explicit_type_overload_name_ok");
     require(out[..], "def g__Key_2 (k : Key) : Int64 := Id.run do\n  return 1", "explicit_type_overload_name_ok");
     require(out[..], "return ((g__Key_2 k) * 10) + (g__Key k)", "explicit_type_overload_name_ok");
@@ -236,14 +237,22 @@ fn single_file_cases() {
     require(out[..], "def ok (x : UInt8) : UInt8", "refused_call_skip_ok");
     require(out[..], "-- hiss: skipped bad: unsupported generic call whose type argument only a literal gives: idt (T)", "refused_call_skip_ok");
     print("refused_call_skip_ok");
-    // An instance at a global struct takes another name than a concrete
-    // overload of that struct, which a type overload names `g__Key`.
+    // A reference meets `g(k: Key)` exactly, as what it refers to: the
+    // concrete overload is the call, as for a Key variable, and no instance
+    // of g<K> is made.
     translate("struct Key { k: i64 }\nfn g<K>(k: const K&) -> i64 { return 1; }\nfn g(k: Key) -> i64 { return 2; }\nfn h(r: const Key&) -> i64 { return g(r); }\nfn hk(n: i64) -> i64 { let k = Key { k: n }; return g(k); }\n", out);
-    require(out[..], "def g__Key (k : Key) : Int64", "type_overload_name_ok");
-    require(out[..], "return g__Key r", "type_overload_name_ok");
-    require(out[..], "return g__Key k", "type_overload_name_ok");
-    require_not(out[..], "def g__Key_2", "type_overload_name_ok");
+    require(out[..], "def g (k : Key) : Int64", "type_overload_name_ok");
+    require(out[..], "return g r", "type_overload_name_ok");
+    require(out[..], "return g k", "type_overload_name_ok");
+    require_not(out[..], "def g__Key", "type_overload_name_ok");
     print("type_overload_name_ok");
+    // A concrete function beside a generic one of its parameters (which a
+    // function value takes besides) is no overload of the same signature.
+    translate("fn fetch(x: i64) -> i64 { return x + 1; }\nfn fetch<F>(x: i64) -> i64 { return F(x); }\nfn use_fetch() -> i64 { return fetch(3); }\n", out);
+    require(out[..], "def fetch (x : Int64) : Int64", "twin_overload_ok");
+    require(out[..], "def use_fetch : Int64 := Id.run do\n  return fetch 3", "twin_overload_ok");
+    require_not(out[..], "skipped fetch: unsupported overload", "twin_overload_ok");
+    print("twin_overload_ok");
 }
 
 fn multi_file_cases(dir: const u8[:]) {

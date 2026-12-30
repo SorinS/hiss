@@ -24,12 +24,12 @@ def add__i64 (a : Int64) (b : Int64) : Int64 := Id.run do
 def add_i64 (x : Int64) : Int64 := Id.run do
   return add__i64 x 200
 
-def tag__u64_a4 (x : Array UInt64) : Int64 := Id.run do
+def tag (x : Array UInt64) : Int64 := Id.run do
   return 4
 
 def tag_four : Int64 := Id.run do
   let w : Array UInt64 := #[1, 2, 3, 4]
-  return tag__u64_a4 w
+  return tag w
 
 def tag__u64_6 (x : Array UInt64) : Int64 := Id.run do
   return 0
@@ -38,7 +38,7 @@ def tag_six : Int64 := Id.run do
   let w : Array UInt64 := (Array.replicate 6 (0))
   return tag__u64_6 w
 
-def widest__u32 (a : UInt32) : Int64 := Id.run do
+def widest (a : UInt32) : Int64 := Id.run do
   return 2
 
 def widest__u16 (a : UInt16) : Int64 := Id.run do
@@ -48,16 +48,16 @@ def widest_u16 (x : UInt16) : Int64 := Id.run do
   return widest__u16 x
 
 def widest_u32 (x : UInt32) : Int64 := Id.run do
-  return widest__u32 x
+  return widest x
 
-def g__Key (k : Key) : Int64 := Id.run do
+def g (k : Key) : Int64 := Id.run do
   return 2
 
 def g_ref (r : Key) : Int64 × Key := Id.run do
   let mut r := r
-  return (g__Key r, r)
+  return (g r, r)
 
-def half__f64 (a : Float) : Int64 := Id.run do
+def half (a : Float) : Int64 := Id.run do
   return 2
 
 def half__f32 (a : Float32) : Int64 := Id.run do
@@ -66,14 +66,14 @@ def half__f32 (a : Float32) : Int64 := Id.run do
 def half_f32 (x : Float32) : Int64 := Id.run do
   return half__f32 x
 
-def fx__u64_a4__u64_a4 (r : Array UInt64) (a : Array UInt64) : Int64 × Array UInt64 := Id.run do
+def fx (r : Array UInt64) (a : Array UInt64) : Int64 × Array UInt64 := Id.run do
   let mut r := r
   return (4, r)
 
 def fx_four : Int64 := Id.run do
   let mut r : Array UInt64 := (Array.replicate 4 (0))
   let a : Array UInt64 := (Array.replicate 4 (1))
-  let (_h1, _h0) := fx__u64_a4__u64_a4 (r) (a)
+  let (_h1, _h0) := fx (r) (a)
   r := _h0
   return _h1
 
@@ -90,7 +90,7 @@ def fx_six : Int64 := Id.run do
 
 def fx_through (r : Array UInt64) (a : Array UInt64) : Int64 × Array UInt64 := Id.run do
   let mut r := r
-  let (_h1, _h0) := fx__u64_a4__u64_a4 (r) (a)
+  let (_h1, _h0) := fx (r) (a)
   r := _h0
   return (_h1, r)
 
