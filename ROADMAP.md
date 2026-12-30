@@ -41,6 +41,9 @@
 - [x] Counted `while` loops as a `for` over their trips or a `let rec` with
   `termination_by`, and recursion with a decreasing argument as a `def` with
   `termination_by` (`Hiss.trips`, `Hiss.bits`, `Hiss.Step`).
+- [x] Calls into goose's std, where they reach std's function, as `Hiss`
+  models: `rotl`, `rotr`, `byte_swap`, `position`, `find`, `rfind`,
+  `starts_with`, `ends_with`, `compare` and binary's readers.
 - [ ] Termination of the other shapes (a `decreases` measure, explicit
   `fuel`), and `coro fn` lowering.
 

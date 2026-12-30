@@ -73,6 +73,10 @@ struct AnalysisState {
     allow_io:       bool = false,
     // hiss lean --fn: only the selected functions and what they use.
     fn_filtered: bool = false,
+    // hiss read every module the program imports, std's aside
+    // (program_reads_all_imports): a call it cannot resolve may be one
+    // into std (std_call_reaches_std).
+    closed_world: bool = false,
 }
 
 fn is_scalar_ty_kind(k: TyKind) -> bool {
@@ -1332,6 +1336,133 @@ fn check_scalar_builtin_call(db: const CompilerDb&, node_id: i32) -> bool {
     return false;
 }
 
+// Calls into Goose's standard library (goose_spec.md §12). hiss reads no
+// std module: a call of a function the program does not declare, where it
+// reaches std's, is written as a Hiss model of std's function
+// (lean/Hiss/Prelude.lean), for the argument types std takes.
+
+// Whether the program declares a function `bare` in namespace `ns` ("" the
+// global one), generic, extern or skipped.
+fn program_declares_fn(db: const CompilerDb&, st: const AnalysisState&, ns: const u8[:], bare: const u8[:]) -> bool {
+    for p in st.plans {
+        guard trim_ascii_ws(text_of(db, db.nodes[p.fn_node].span)) == bare else { continue; }
+        if effective_fn_ns(db, p.fn_node, p.file_id) == ns { return true; }
+    }
+    return false;
+}
+
+// Whether a function nested in `fn_node` is named `bare`: in its scope a
+// call of `bare` resolves to it (goose_spec.md §7.5, §11.1).
+fn fn_nests_fn_named(db: const CompilerDb&, fn_node: i32, bare: const u8[:]) -> bool {
+    var cur = db.nodes[fn_node].first;
+    for step in db.nodes.len {
+        guard cur >= 0 && cur < db.nodes.len else { break; }
+        if db.nodes[cur].kind == AstKind.FnDecl && trim_ascii_ws(text_of(db, db.nodes[cur].span)) == bare {
+            return true;
+        }
+        cur = advance_preorder(db, fn_node, cur);
+    }
+    return false;
+}
+
+// Whether a call of `bare`, which std declares in namespace `home`, reaches
+// std's (goose_spec.md §11.1). hiss read every module the program imports
+// (closed_world), so no module it did not read declares the name. The call
+// names std's namespace (`binary::u32be`, `::position`), or, unqualified or
+// as a method (`s.starts_with(p)`), a global function of std. The program
+// declares no function of that name in the namespace called, nor, for an
+// unqualified call, in the caller's (an unqualified name resolves there
+// first, then in the global namespace, and overload sets never merge),
+// where no other std module declares one either; and none is nested in the
+// caller.
+fn std_call_reaches_std(db: const CompilerDb&, st: const AnalysisState&, plan_idx: i32, node_id: i32, home: const u8[:]) -> bool {
+    guard st.closed_world else { return false; }
+    let raw = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
+    let fid = db.nodes[node_id].span.file_id;
+    var resolved: u8[>..] = [];
+    let is_call = db.nodes[node_id].kind == AstKind.CallExpr;
+    let name = if is_call && resolve_ns_alias_dyn(db, fid, raw, resolved) { resolved[..] } else { raw };
+    let bare = strip_ns_prefix(name);
+    let at = slice_find(name, "::");
+    let caller = st.plans[plan_idx];
+    if at >= 0 {
+        let qual = trim_ascii_ws(name[..at]);
+        guard qual == home && !program_declares_fn(db, st, qual, bare) else { return false; }
+    } else {
+        guard home.len == 0 && !program_declares_fn(db, st, "", bare) else { return false; }
+        let caller_ns = effective_fn_ns(db, caller.fn_node, caller.file_id);
+        if caller_ns.len > 0 {
+            guard !std_ns_declares(caller_ns, bare) && !program_declares_fn(db, st, caller_ns, bare) else { return false; }
+        }
+    }
+    return !fn_nests_fn_named(db, caller.fn_node, bare);
+}
+
+// The element type of an array or slice argument, Unknown for another.
+fn seq_elem_kind(db: const CompilerDb&, node_id: i32) -> TyKind {
+    guard node_id >= 0 && node_id < db.nodes.len else { return TyKind.Unknown; }
+    let k = db.nodes[node_id].ty_kind;
+    if k == TyKind.ByteSlice || k == TyKind.ByteBuf { return TyKind.U8; }
+    if k == TyKind.Slice { return db.nodes[node_id].elem_ty; }
+    return TyKind.Unknown;
+}
+
+// An element type whose `==` the models compare with Lean's: an integer
+// or a bool (goose_spec.md §4.5).
+fn is_eq_elem_kind(k: TyKind) -> bool {
+    return is_int_ty(k) || k == TyKind.Bool;
+}
+
+// An argument at exactly the type `want`, with no conversion.
+fn arg_has_kind(db: const CompilerDb&, node_id: i32, want: TyKind) -> bool {
+    guard node_id >= 0 && node_id < db.nodes.len else { return false; }
+    return db.nodes[node_id].ty_kind == want && db.nodes[node_id].coerce_ty == TyKind.Unknown;
+}
+
+// Whether a call's arguments have types at which std's function `bare` is
+// what the Hiss model computes (stdlib/std.goose, stdlib/binary.goose):
+// `rotl` and `rotr` of a u32 or a u64 by a count of any integer type,
+// `byte_swap` of a u16, u32 or u64, `position`, `find`, `rfind`,
+// `starts_with` and `ends_with` over arrays or slices of integers or bools,
+// `compare` of two byte strings, and binary's readers of a byte string at
+// an integer position. No trailing block: `find(xs) { ... }` is another
+// function.
+fn std_pure_args_fit(db: const CompilerDb&, node_id: i32, bare: const u8[:]) -> bool {
+    let a0 = db.nodes[node_id].first;
+    let a1 = if a0 >= 0 { db.nodes[a0].next } else { -1 };
+    let argc = count_call_args(db, node_id);
+    if bare == "byte_swap" {
+        guard argc == 1 else { return false; }
+        return arg_has_kind(db, a0, TyKind.U16) || arg_has_kind(db, a0, TyKind.U32) || arg_has_kind(db, a0, TyKind.U64);
+    }
+    guard argc == 2 && a1 >= 0 && db.nodes[a1].kind != AstKind.TrailingBlock else { return false; }
+    let t1 = db.nodes[a1].ty_kind;
+    if bare == "rotl" || bare == "rotr" {
+        guard arg_has_kind(db, a0, TyKind.U32) || arg_has_kind(db, a0, TyKind.U64) else { return false; }
+        return is_int_ty(t1) || t1 == TyKind.IntLit;
+    }
+    let e0 = seq_elem_kind(db, a0);
+    if std_pure_model_ns(bare) == "binary" { return e0 == TyKind.U8 && is_int_ty(t1); }
+    if bare == "compare" { return e0 == TyKind.U8 && seq_elem_kind(db, a1) == TyKind.U8; }
+    guard is_eq_elem_kind(e0) else { return false; }
+    if bare == "position" { return arg_has_kind(db, a1, e0); }
+    return seq_elem_kind(db, a1) == e0;
+}
+
+// A call into std that hiss writes as a Hiss model: the name has one
+// (std_pure_model_ns), the arguments fit it, and the call reaches std's.
+// binary's readers abort on a position out of bounds.
+fn check_std_pure_call(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, node_id: i32) -> bool {
+    let k = db.nodes[node_id].kind;
+    guard k == AstKind.CallExpr || k == AstKind.UfcsCallExpr else { return false; }
+    let bare = strip_ns_prefix(trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+    let home = std_pure_model_ns(bare);
+    guard home != "-" && std_pure_args_fit(db, node_id, bare) else { return false; }
+    guard std_call_reaches_std(db, st, plan_idx, node_id, home) else { return false; }
+    if home.len > 0 { st.plans[plan_idx].may_abort = true; }
+    return true;
+}
+
 fn is_alias_sensitive_param(td: TypeDesc) -> bool {
     return is_mut_ref_param(td) || td.kind == TyKind.Struct || is_slice_or_buf_ty(td.kind);
 }
@@ -2456,6 +2587,7 @@ fn check_call_node(db: const CompilerDb&, st: AnalysisState&, plan_idx: i32, nod
             }
             return;
         }
+        if check_std_pure_call(db, st, plan_idx, node_id) { return; }
         // abs and clamp, which Hiss does not define, were written as calls
         // to unknown Lean functions.
         let base = strip_ns_prefix(name);

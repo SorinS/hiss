@@ -1235,6 +1235,32 @@ fn is_ct_barrier_builtin(name: const u8[:]) -> bool {
     return base == "ct_barrier_u8" || base == "ct_barrier_u32" || base == "ct_barrier_u64";
 }
 
+// Functions of Goose's standard library whose calls hiss writes as a Hiss
+// model (lean/Hiss/Prelude.lean, goose_spec.md §12): pure functions of
+// their arguments. The namespace std declares `bare` in: "" for the global
+// ones of std.goose, "binary" for the readers of binary.goose; "-" for a
+// name hiss has no model of.
+fn std_pure_model_ns(bare: const u8[:]) -> const u8[:] {
+    if bare == "rotl" || bare == "rotr" || bare == "byte_swap" || bare == "position" { return ""; }
+    if bare == "find" || bare == "rfind" || bare == "starts_with" || bare == "ends_with" || bare == "compare" {
+        return "";
+    }
+    if bare == "u16be" || bare == "u32be" || bare == "u64be" { return "binary"; }
+    if bare == "u16le" || bare == "u32le" || bare == "u64le" { return "binary"; }
+    return "-";
+}
+
+// Whether a std module declares `bare` in namespace `ns` too, besides the
+// one hiss models: a call from code of namespace `ns` reaches that one, as
+// an unqualified name resolves in the caller's namespace first and overload
+// sets never merge across namespaces (goose_spec.md §11.1). regex.goose's
+// find, json.goose's format_int and path.goose's split.
+fn std_ns_declares(ns: const u8[:], bare: const u8[:]) -> bool {
+    if ns == "regex" && bare == "find" { return true; }
+    if ns == "json" && bare == "format_int" { return true; }
+    return ns == "path" && bare == "split";
+}
+
 fn is_bounded_byte_vec_ty(t: const u8[:]) -> bool {
     guard slice_starts_with(t, "u8[..") && slice_ends_with(t, "]") else { return false; }
     guard t.len > 6 else { return false; }

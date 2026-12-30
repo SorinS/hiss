@@ -522,6 +522,26 @@ recursive fn lower_io_builtin_call(
     bapp(ec, val, ")");
 }
 
+// The Hiss function a call of no function of the program is written as: a
+// scalar builtin (lean_scalar_builtin_name), also for an extern fn of the
+// program whose calls are one (is_builtin_extern_callee), or a model of a
+// function of std (lean_std_pure_name), which a method call reaches too.
+fn builtin_call_lean_name(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, pidx: i32) -> const u8[:] {
+    let k = db.nodes[node_id].kind;
+    if k == AstKind.CallExpr && (pidx < 0 || is_builtin_extern_callee(db, st, node_id, pidx)) {
+        let b = lean_scalar_builtin_name(trim_ascii_ws(text_of(db, db.nodes[node_id].span)));
+        if b.len > 0 { return b; }
+    }
+    guard pidx < 0 && (k == AstKind.CallExpr || k == AstKind.UfcsCallExpr) else { return ""; }
+    return lean_std_pure_name(db, node_id);
+}
+
+// A builtin whose Hiss function gives a `Res`, read with `←`.
+fn is_monadic_builtin(bname: const u8[:]) -> bool {
+    if bname == "Hiss.div_euclid" || bname == "Hiss.rem" || bname == "Hiss.abort" { return true; }
+    return lean_std_pure_aborts(bname);
+}
+
 // `abort(msg)` or `panic(msg)`, the builtins: Hiss.abort takes no message,
 // so the call is written without its argument.
 fn is_abort_builtin_call(db: const CompilerDb&, st: const AnalysisState&, node_id: i32, pidx: i32) -> bool {
@@ -1248,13 +1268,8 @@ fn write_call_inline(
         out.append(")");
         return;
     }
-    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
-    let bname = if db.nodes[node_id].kind == AstKind.CallExpr && (pidx < 0 || is_ext) {
-        lean_scalar_builtin_name(name)
-    } else {
-        ""
-    };
-    let is_mon_builtin = is_assert || bname == "Hiss.div_euclid" || bname == "Hiss.rem" || bname == "Hiss.abort";
+    let bname = builtin_call_lean_name(db, st, node_id, pidx);
+    let is_mon_builtin = is_assert || is_monadic_builtin(bname);
     let monadic = is_mon_builtin || (bname.len == 0 && is_abort_callee_node(db, st, node_id));
     let first = is_first_of_pair(db, node_id, bname);
     if monadic { out.append("(← "); } else if paren || first { out.append("("); }
@@ -2296,12 +2311,7 @@ fn write_call_target_buf(
     call_buf: u8[..4096]&,
 ) {
     let name = trim_ascii_ws(text_of(db, db.nodes[node_id].span));
-    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
-    let bname = if (pidx < 0 || is_ext) && db.nodes[node_id].kind == AstKind.CallExpr {
-        lean_scalar_builtin_name(name)
-    } else {
-        ""
-    };
+    let bname = builtin_call_lean_name(db, st, node_id, pidx);
     if bname.len > 0 {
         bapp(ec, call_buf, bname);
     } else if pidx >= 0 && pidx < st.plans.len {
@@ -2500,13 +2510,8 @@ recursive fn lower_call_expr(
         emit_lower_call_mut_ref(db, st, ec, node_id, pidx, call_buf[..], depth, out, val);
         return;
     }
-    let is_ext = is_builtin_extern_callee(db, st, node_id, pidx);
-    let bname = if (pidx < 0 || is_ext) && db.nodes[node_id].kind == AstKind.CallExpr {
-        lean_scalar_builtin_name(name)
-    } else {
-        ""
-    };
-    let is_mon_builtin = name == "assert" || bname == "Hiss.div_euclid" || bname == "Hiss.rem" || bname == "Hiss.abort";
+    let bname = builtin_call_lean_name(db, st, node_id, pidx);
+    let is_mon_builtin = name == "assert" || is_monadic_builtin(bname);
     let monadic = is_mon_builtin || (pidx >= 0 && pidx < st.plans.len && st.plans[pidx].may_abort);
     if monadic {
         finish_lowered(out, ec, depth, call_buf[..], val);

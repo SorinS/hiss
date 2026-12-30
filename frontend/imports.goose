@@ -738,6 +738,54 @@ fn should_follow_import(
     return cfg.follow_imports;
 }
 
+// Whether hiss read every module the program imports, std's aside: each
+// import of each file it read was followed and loaded, or names a std
+// module (goose_spec.md §11.1, §12). Only then is a call to a function
+// hiss cannot resolve one into std: else it may call a function of a
+// module hiss did not read.
+fn program_reads_all_imports(db: const CompilerDb&) -> bool {
+    for fi in db.files.len {
+        let mod_id = db.files[fi].root_node;
+        guard mod_id >= 0 && mod_id < db.nodes.len else { continue; }
+        var child = db.nodes[mod_id].first;
+        for step in db.nodes.len {
+            guard child >= 0 && child < db.nodes.len else { break; }
+            if db.nodes[child].kind == AstKind.Import && !import_was_read(db, fi as i32, child) {
+                return false;
+            }
+            child = db.nodes[child].next;
+        }
+    }
+    return true;
+}
+
+// An import hiss loaded (handle_import_child_env), or one of a std module
+// that no module of the importing package shadows: an import resolves in
+// the importing file's package first (goose_spec.md §11.1), and hiss
+// follows no import of a std module's name. Without the package's root,
+// a file of that name in any directory above the importing file shadows it.
+fn import_was_read(db: const CompilerDb&, fid: i32, imp: i32) -> bool {
+    if db.nodes[imp].ref_sym >= 0 { return true; }
+    let name = trim_ascii_ws(text_of(db, db.nodes[imp].span));
+    guard is_stdlib_import(name) && db.nodes[imp].aux_span.len == 0 else { return false; }
+    var cand: u8[>..] = [];
+    let pkg = text_of(db, db.files[fid].pkg_root_span);
+    if pkg.len > 0 { return !try_dotted_in_base(pkg, name, cand); }
+    var dir: u8[>..] = [];
+    dir.append(dir_of_path(text_of(db, db.files[fid].disk_span)));
+    for step in 32 {
+        if try_dotted_in_base(dir[..], name, cand) { return false; }
+        if dir[..] == "." || dir.len == 0 { break; }
+        let parent = parent_of_dir(dir[..]);
+        if parent == ".." || parent == dir[..] { break; }
+        var next: u8[>..] = [];
+        next.append(parent);
+        dir.clear();
+        dir.append(next[..]);
+    }
+    return true;
+}
+
 fn collect_sourced_pkgs_in_file(db: const CompilerDb&, env: ImportEnv&, file_id: i32) {
     guard file_id >= 0 && file_id < db.files.len else { return; }
     let mod_id = db.files[file_id].root_node;
@@ -828,6 +876,8 @@ recursive fn handle_import_child_env(
 ) {
     let dep_id = resolve_and_load_dep_env(db, cfg, env, file_id, child);
     guard dep_id >= 0 && dep_id < db.files.len else { return; }
+    // The import read (program_reads_all_imports).
+    db.nodes[child].ref_sym = dep_id;
     if db.files[dep_id].visit_state == VisitState.Active {
         let haz = new_node(db, AstKind.UnresolvedHazard, db.nodes[child].span);
         db.nodes[haz].aux_span = put_text(db, "circular import cycle detected");
