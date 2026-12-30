@@ -5879,6 +5879,9 @@ fn plan_matches_type_overload(
     guard j >= 0 && j != i && j < st.plans.len else { return false; }
     let n_i = st.plans[i].fn_node;
     let n_j = st.plans[j].fn_node;
+    // A generic function is written only as its instances, under their
+    // own names: no overload of its name to tell apart.
+    guard !is_generic_template(db, n_i) && !is_generic_template(db, n_j) else { return false; }
     guard trim_ascii_ws(text_of(db, db.nodes[n_j].span)) == ni else { return false; }
     guard effective_fn_ns(db, n_j, st.plans[j].file_id) == nsi else { return false; }
     return count_fn_params(db, n_j) == ai && !fn_param_types_equal(db, n_i, n_j);
@@ -5975,12 +5978,17 @@ fn mark_overloads(db: const CompilerDb&, st: AnalysisState&) {
     for i in st.plans.len {
         if !st.plans[i].selected { continue; }
         let n_i = st.plans[i].fn_node;
+        // A generic function is written only as its instances: it takes no
+        // name an overload of it has (`fetch` beside `fetch<S>`, which takes
+        // a function value besides the same parameters).
+        if is_generic_template(db, n_i) { continue; }
         let ni = trim_ascii_ws(text_of(db, db.nodes[n_i].span));
         let nsi = effective_fn_ns(db, n_i, st.plans[i].file_id);
         let ai = count_fn_params(db, n_i);
         for j in st.plans.len {
             if i == j || !st.plans[j].selected { continue; }
             let n_j = st.plans[j].fn_node;
+            if is_generic_template(db, n_j) { continue; }
             let nj = trim_ascii_ws(text_of(db, db.nodes[n_j].span));
             let nsj = effective_fn_ns(db, n_j, st.plans[j].file_id);
             if ni == nj && nsi == nsj {
